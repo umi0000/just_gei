@@ -27,6 +27,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from package.audio import BeatGrid
+from package.audio_playback import output_sample_rate_candidates
 from package.auto_choreographer import AutoChoreographer
 from package.chart import Chart, ChartMove, ScoringWindow, save_chart, load_chart
 from package.lib.dataset import preprocess_for_model
@@ -56,6 +57,18 @@ def make_skel(n_frames, fps=30, motion_type="wave", seed=0):
 
 def main() -> None:
     print("\n=== just_dance_like E2E test ===\n")
+
+    # Output-rate ordering must follow each device instead of a hard-coded rate.
+    assert output_sample_rate_candidates(
+        {"default_samplerate": 44100}, 48000
+    )[:2] == [44100, 48000]
+    assert output_sample_rate_candidates(
+        {"default_samplerate": 48000}, 44100
+    )[:2] == [48000, 44100]
+    assert output_sample_rate_candidates(
+        {"default_samplerate": 96000}, 44100
+    )[:2] == [96000, 44100]
+    print("Audio output rates: 44.1/48/96 kHz device adaptation OK")
 
     # ---- 1. Synthesize Audio BeatGrid ----------------------------------
     bpm = 120.0

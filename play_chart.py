@@ -1,14 +1,13 @@
-"""Play a dance game: webcam -> realtime ProtoGCN scoring + OpenCV UI.
+"""Play a dance game: webcam + chart audio -> realtime scoring + OpenCV UI.
 
 Usage
 -----
     python play_chart.py --chart data/charts/song.chart.json \\
         --move-library data/ref_moves --cam 0
 
-The chart references an audio_path that is loaded for timing (BPM only); audio
-playback itself is currently left as a TODO (中生出 a print op line).
-
-Press ``q`` or ``Esc`` to exit.
+The chart references an audio_path; when available, it is played directly and
+the audio clock drives chart timing. Press ``Space`` to pause/resume, ``q`` or
+``Esc`` to exit.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from package.chart import load_chart
+from package.audio_playback import list_output_devices
 from package.lib.protogcn_model import ProtoGCN
 from package.move_tables import MoveLibrary, load_move_library
 from package.runtime import GameRuntime
@@ -27,8 +27,8 @@ from package.runtime import GameRuntime
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Play/live-score a chart with webcam.")
-    parser.add_argument("--chart", required=True, help="Path to the chart .json file.")
-    parser.add_argument("--move-library", required=True,
+    parser.add_argument("--chart", help="Path to the chart .json file.")
+    parser.add_argument("--move-library",
                         help="Directory with trained MoveTable .npz files.")
     parser.add_argument("--cam", type=int, default=0, help="Webcam index (0 default).")
     parser.add_argument("--window-frames", type=int, default=60)
@@ -37,7 +37,26 @@ def main() -> None:
     parser.add_argument("--in-channels", type=int, default=2, choices=[2, 3])
     parser.add_argument("--max-seconds", type=float, default=None,
                         help="Stop loop after this many seconds (debugging).")
+    parser.add_argument("--no-audio", action="store_true",
+                        help="Disable built-in chart audio playback.")
+    parser.add_argument("--audio-volume", type=float, default=1.0,
+                        help="Audio playback volume multiplier (default 1.0).")
+    parser.add_argument("--audio-device", default=None,
+                        help="Output device index or name substring for sounddevice.")
+    parser.add_argument("--list-audio-devices", action="store_true",
+                        help="List available output audio devices and exit.")
     args = parser.parse_args()
+
+    if args.list_audio_devices:
+        print("Output audio devices:")
+        for line in list_output_devices():
+            print("  " + line)
+        return
+
+    if not args.chart:
+        parser.error("--chart is required unless --list-audio-devices is used")
+    if not args.move_library:
+        parser.error("--move-library is required unless --list-audio-devices is used")
 
     print("Loading chart:", args.chart)
     chart = load_chart(args.chart)
@@ -56,7 +75,10 @@ def main() -> None:
     runtime = GameRuntime(chart=chart, move_library=lib, model=model,
                           cam_index=args.cam, window_frames=args.window_frames,
                           pass_threshold=args.pass_threshold,
-                          visualize=True)
+                          visualize=True,
+                          audio_enabled=not args.no_audio,
+                          audio_volume=args.audio_volume,
+                          audio_device=args.audio_device)
     stats = runtime.run(max_seconds=args.max_seconds)
 
     pv = (stats.n_hit / max(1, stats.n_hit + stats.n_miss)) * 100.0

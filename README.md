@@ -9,8 +9,8 @@
 - 可以从歌曲和参考舞蹈视频生成草稿谱面。
 - 可以训练一个小型参考动作库，例如 `wave`、`squat`、`start`。
 - 可以用 OpenCV 编辑谱面、改动作名、调整命中窗口。
-- 可以打开摄像头实时识别人体 Pose，并按谱面打分。
-- 运行时暂时 **不播放音乐**；需要你用外部播放器手动播放歌曲并尽量同步开始。
+- 可以在编辑器和游玩运行时直接播放谱面引用的音乐。
+- 可以打开摄像头实时识别人体 Pose，并按音乐时间打分。
 - ProtoGCN 目前是随机初始化但确定性的特征提取器，没有加载大型预训练权重。
 
 ## 运行原理
@@ -64,6 +64,7 @@ just_dance_like/
 ├── demos/                       # 可放参考动作或参考舞蹈视频
 └── package/
     ├── audio.py
+    ├── audio_playback.py
     ├── auto_choreographer.py
     ├── chart.py
     ├── editor.py
@@ -306,6 +307,11 @@ python edit_chart.py \
   --out data/charts/song_edited.chart.json
 ```
 
+编辑器默认会加载 `chart.audio_path` 指向的音乐，按 `Space` 播放 / 暂停。
+可以用 `--no-audio` 关闭播放，或用 `--audio-volume 0.7` 调整音量。
+如果默认输出设备不工作，也可以用 `--list-audio-devices` 查看设备，再用
+`--audio-device` 指定。
+
 编辑器按键：
 
 ```text
@@ -318,6 +324,7 @@ n           收窄命中窗口
 - / _       把当前动作移动到上一个拍点
 Left/Right  时间光标前后移动 0.1 秒
 Up/Down     时间光标前后移动 1 秒
+Space       播放 / 暂停音乐，播放时光标会跟随音乐
 s           保存
 q / Esc     退出
 ```
@@ -362,13 +369,15 @@ python play_chart.py \
 - `--embed-dim 128`：必须和训练动作库时保持一致。
 - `--in-channels 2`：必须和训练动作库时保持一致。
 - `--max-seconds 10`：运行指定秒数后自动退出，方便调试。
+- `--no-audio`：关闭内置音乐播放，退回无声计时模式。
+- `--audio-volume 1.0`：音乐音量倍率。
+- `--audio-device 3`：手动指定输出设备编号或名称片段；默认不传，跟随系统默认输出。
+- `--list-audio-devices`：列出可用输出设备后退出。
 
-运行时不会播放音乐。实际试玩时可以这样做：
+运行时会自动播放 `chart.audio_path` 指向的音乐，并使用音频播放时间作为判定时间。
+窗口中按 `Space` 可以暂停 / 继续，按 `q` 或 `Esc` 退出。
 
-1. 先准备好外部播放器里的歌曲。
-2. 运行 `play_chart.py`。
-3. 窗口打开后立刻开始播放歌曲。
-4. 根据画面里的即将到来的动作提示跳舞。
+如果音乐文件找不到，或者系统没有可用音频输出设备，程序会打印警告并退回无声计时模式。
 
 ## 谱面格式
 
@@ -482,12 +491,59 @@ just_dance_like/models/pose_landmarker.task
 - 训练动作库和游玩时的 `--embed-dim` 或 `--in-channels` 不一致。
 - 参考动作视频和玩家动作差异太大。
 - 训练片段截取范围不准，里面包含了太多无关动作。
-- 音乐是外部播放的，开始时间没有对齐，导致 `beat_score` 很低。
+- 音乐播放设备不可用，程序退回了无声计时模式，开始时间没有对齐。
 
 ### 编辑器或运行时没有声音
 
-这是当前版本的预期行为。编辑器只画波形和拍点，运行时只计时和打分。
-需要用外部播放器播放歌曲。
+可以按顺序检查：
+
+- 是否安装了 `sounddevice`：`python -m pip install -r requirements.txt`。
+- `chart.audio_path` 指向的音乐文件是否存在。
+- 系统默认音频输出设备是否可用。
+- 是否传了 `--no-audio`。
+- 终端里是否打印了 `audio playback disabled` 或 `audio file not found`。
+
+先列出程序能看到的音频输出设备：
+
+```bash
+python play_chart.py --list-audio-devices
+```
+
+编辑器也可以用同样的方式列设备：
+
+```bash
+python edit_chart.py --list-audio-devices
+```
+
+如果输出是 `No output audio devices found.`，说明当前运行环境没有暴露系统音频输出。
+在这种情况下，换到本机普通终端运行项目，或检查系统声音输出设备。
+
+如果能看到设备编号，可以手动指定：
+
+```bash
+python play_chart.py \
+  --chart data/charts/song_edited.chart.json \
+  --move-library data/ref_moves \
+  --cam 0 \
+  --audio-device 3
+```
+
+### 音乐有爆音、断续声或杂音
+
+播放器启动时会查询当前输出设备，并协商该设备真正支持的采样率；不会写死
+44.1、48 或 96 kHz。默认跟随系统输出设备，只有排查设备选择问题时才需要传
+`--audio-device`。播放器同时使用稳定性优先的音频缓冲。
+运行时 HUD 如果出现 `underflow=N`，表示动作识别负载导致音频缓冲来不及补充；
+可以关闭其他占用 CPU 的程序，或减小 `--window-frames` 后再试。
+
+如果没有 `underflow`，但声音明显失真，先降低音量排除削波：
+
+```bash
+python play_chart.py \
+  --chart data/charts/song_edited.chart.json \
+  --move-library data/ref_moves \
+  --audio-volume 0.7
+```
 
 ### MediaPipe / Matplotlib 提示缓存目录不可写
 
@@ -525,6 +581,7 @@ python -m py_compile \
   create_chart.py \
   edit_chart.py \
   train_moves.py \
+  package/audio_playback.py \
   package/runtime.py \
   package/scoring.py
 ```
@@ -537,7 +594,6 @@ python test_pipeline.py
 
 ## 已知限制
 
-- 运行时不播放音乐，需要外部播放器手动同步。
 - 自动制谱目前只生成候选动作时间，不自动给动作分类。
 - Beat grid 是单 BPM，不处理整首歌中的复杂变速。
 - ProtoGCN 没有加载预训练权重，动作识别更适合作为原型验证。

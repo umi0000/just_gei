@@ -7,12 +7,12 @@ Main loop:
   * For each ChartMove whose scoring window overlaps "now" (current player
     time), compute FrameScore via :class:`ScoreEngine`.
   * Maintain combo, total score, and produce simple visual feedback.
-
-Renders with :mod:`player_ui`.
+  * Optionally play chart audio and use the audio clock for scoring.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -23,6 +23,7 @@ import time as time_module
 from .lib.skeleton_extractor import SkeletonExtractor
 from .lib.dataset import preprocess_for_model
 from .lib.protogcn_model import ProtoGCN
+from .audio_playback import AudioPlaybackError, AudioPlayer, resolve_audio_path
 from .chart import Chart, ChartMove
 from .move_tables import MoveLibrary
 from .scoring import ScoreEngine, FrameScore
@@ -75,6 +76,9 @@ class GameRuntime:
         weights: Tuple[float, float, float] = (0.6, 0.25, 0.15),
         extractor: Optional[SkeletonExtractor] = None,
         visualize: bool = True,
+        audio_enabled: bool = True,
+        audio_volume: float = 1.0,
+        audio_device: Optional[str] = None,
     ) -> None:
         self.chart = chart
         self.move_library = move_library
@@ -94,6 +98,11 @@ class GameRuntime:
         self.stats = GameStats()
         self.stats.reset(len(chart.moves))
         self.visualize = visualize
+        self.audio_enabled = audio_enabled
+        self.audio_volume = audio_volume
+        self.audio_device = audio_device
+        self._audio_player: Optional[AudioPlayer] = None
+        self._audio_status = "off"
         self._roll: List[np.ndarray] = []
         self._start_time = 0.0
         self._frame_count = 0
@@ -106,6 +115,9 @@ class GameRuntime:
         self._last_evaluated: dict = {}
 
     def close(self) -> None:
+        if self._audio_player is not None:
+            self._audio_player.close()
+            self._audio_player = None
         if self.extractor_owned:
             self.extractor.close()
 
@@ -120,10 +132,13 @@ class GameRuntime:
             raise RuntimeError(f"Could not open webcam #{self.cam_index}")
 
         self._start_time = time_module.time()
+        self._start_audio()
         try:
             while True:
-                now = time_module.time() - self._start_time
+                now = self._current_play_time()
                 if max_seconds is not None and now > max_seconds:
+                    break
+                if self._audio_finished(now):
                     break
 
                 ok, frame = cap.read()
@@ -133,7 +148,7 @@ class GameRuntime:
                 # Extract one frame's skeleton.
                 # NOTE: SkeletonExtractor.extract_from_video is the heavy API; here we
                 # mimic it for a single frame.
-                skeleton = self._extract_frame_skeleton(frame, frame_index=int(now * 30))
+                skeleton = self._extract_frame_skeleton(frame, frame_index=self._frame_count)
                 self._frame_count += 1
                 self._last_skeleton = skeleton
 
@@ -180,7 +195,9 @@ class GameRuntime:
                     self._draw(frame, now)
                     cv2.imshow("JustDanceLike - play", frame)
                     k = cv2.waitKey(1) & 0xFF
-                    if k == ord("q") or k == 0x1B:
+                    if k == ord(" ") and self._audio_player is not None:
+                        self._toggle_audio(now)
+                    elif k == ord("q") or k == 0x1B:
                         break
         finally:
             cap.release()
@@ -200,6 +217,60 @@ class GameRuntime:
         except Exception:
             return None
 
+    def _start_audio(self) -> None:
+        self._audio_status = "off"
+        if not self.audio_enabled or not self.chart.audio_path:
+            return
+        audio_path = resolve_audio_path(self.chart.audio_path, self.chart.chart_path)
+        if not os.path.exists(audio_path):
+            print(f"WARN: audio file not found, running without music: {audio_path}")
+            return
+        try:
+            self._audio_player = AudioPlayer(
+                audio_path, volume=self.audio_volume, device=self.audio_device
+            )
+            self._audio_player.play(0.0)
+            self._audio_status = "playing"
+            print(
+                f"Playing audio: {audio_path} "
+                f"({self._audio_player.sample_rate} Hz, {self._audio_player.device_name})"
+            )
+        except AudioPlaybackError as e:
+            print("WARN: audio playback disabled:", e)
+            if self._audio_player is not None:
+                self._audio_player.close()
+                self._audio_player = None
+            self._audio_status = "off"
+
+    def _current_play_time(self) -> float:
+        if self._audio_player is not None:
+            return self._audio_player.current_time_sec
+        return time_module.time() - self._start_time
+
+    def _audio_finished(self, now: float) -> bool:
+        if self._audio_player is None:
+            return False
+        if self._audio_player.is_playing:
+            return False
+        duration = self.chart.duration_sec or self._audio_player.duration_sec
+        return now >= max(0.0, duration - 0.02)
+
+    def _toggle_audio(self, now: float) -> None:
+        if self._audio_player is None:
+            return
+        try:
+            if self._audio_player.is_playing:
+                self._audio_player.pause()
+                self._audio_status = "paused"
+            else:
+                self._audio_player.play(now)
+                self._audio_status = "playing"
+        except AudioPlaybackError as e:
+            print("WARN: audio playback disabled:", e)
+            self._audio_player.close()
+            self._audio_player = None
+            self._audio_status = "off"
+
     def _draw(self, frame: np.ndarray, now: float) -> None:
         h, w = frame.shape[:2]
         if self._last_skeleton is not None:
@@ -209,7 +280,12 @@ class GameRuntime:
         cv2.rectangle(frame, (0, 0), (w, 105), (0, 0, 0), -1)
         cv2.putText(frame, f"Score: {int(self.stats.score):>6}  Combo: {self.stats.combo:>3}",
                      (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
-        cv2.putText(frame, f"t={now:5.2f}s  move {len(self.stats.judged)}/{self.stats.n_total_moves}",
+        if self._audio_player is not None:
+            self._audio_status = "playing" if self._audio_player.is_playing else "paused"
+            if self._audio_player.underflow_count:
+                self._audio_status += f" underflow={self._audio_player.underflow_count}"
+        cv2.putText(frame, f"t={now:5.2f}s  audio={self._audio_status}  "
+                          f"move {len(self.stats.judged)}/{self.stats.n_total_moves}",
                      (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
         pose_ok = self._last_skeleton is not None
         pose_rate = 100.0 * self._pose_count / max(1, self._frame_count)

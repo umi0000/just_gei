@@ -8,11 +8,11 @@ Given a draft chart produced by :mod:`auto_choreographer`, the user can:
   * Hit ``w`` to widen / ``n`` to narrow the scoring window for the
     selected move.
   * Hit ``+``/``-`` to shift the selected move to the next/previous beat.
+  * Hit ``Space`` to play/pause the chart audio at the current cursor.
   * Hit ``s`` to save, ``q``/``Esc`` to quit.
 
 A minimal complementary window shows the audio beat ticker via a thin progress
-bar; the audio is *not* played (OpenCV's video streams are used only for
-visualization).
+bar while the audio plays through sounddevice when available.
 
 Heavy editing of audio tracks (e.g., inserting tambourine flashes) is out of
 scope here; full-featured editing is left for a future iteration. The MVP keeps
@@ -28,6 +28,7 @@ import cv2
 import numpy as np
 
 from .audio import BeatGrid, analyze_song
+from .audio_playback import AudioPlaybackError, AudioPlayer, resolve_audio_path
 from .chart import Chart, ChartMove, ScoringWindow, load_chart, save_chart
 from .move_tables import MoveLibrary
 
@@ -94,9 +95,10 @@ def _draw_hud(canvas: np.ndarray, state: dict, move_library: MoveLibrary) -> Non
     lines = [
         f"BPM: {state.get('bpm', 0):.1f}  Moves: {state.get('n_moves', 0)}  "
         f"Selected: {sel_text}  Available moves: {', '.join(move_library.list_moves()) or '(none)'}",
-        f"Mode: {state.get('mode', 'navigate')}  Action input: '{state.get('action_input', '')}'",
+        f"Mode: {state.get('mode', 'navigate')}  Audio: {state.get('audio_status', 'off')}  "
+        f"Action input: '{state.get('action_input', '')}'",
         "[i] insert  [d] delete  [m] rename  [w]/[n] widen/narrow  "
-        "[+]/[-] shift beat  [<-]/[->] cursor step  [s] save  [q] quit",
+        "[+]/[-] shift beat  [<-]/[->] cursor step  [space] play/pause  [s] save  [q] quit",
     ]
     for i, txt in enumerate(lines):
         cv2.putText(canvas, txt, (10, h - 80 + 22 * i),
@@ -110,6 +112,9 @@ def edit_chart(
     canvas_w: int = 1280,
     canvas_h: int = 640,
     step_sec: float = 0.1,
+    audio_enabled: bool = True,
+    audio_volume: float = 1.0,
+    audio_device: Optional[str] = None,
 ) -> Chart:
     """Open an OpenCV window and loop until the user quits.
 
@@ -131,12 +136,26 @@ def edit_chart(
     if move_library_dir and os.path.isdir(move_library_dir):
         ml.load(move_library_dir)
 
+    audio_path = resolve_audio_path(chart.audio_path, chart.chart_path or chart_path)
+    audio_player: Optional[AudioPlayer] = None
+    if audio_enabled and audio_path and os.path.exists(audio_path):
+        try:
+            audio_player = AudioPlayer(audio_path, volume=audio_volume, device=audio_device)
+            print(
+                f"Loaded audio: {audio_path} ({audio_player.duration_sec:.2f}s, "
+                f"{audio_player.sample_rate} Hz, {audio_player.device_name})"
+            )
+        except AudioPlaybackError as e:
+            print("WARN: audio playback disabled:", e)
+    elif audio_enabled and chart.audio_path:
+        print(f"WARN: audio file not found: {audio_path}")
+
     # Down-sample waveform from the song file (if available) for visualization.
     audio_waveform = None
-    if chart.audio_path and os.path.exists(chart.audio_path):
+    if audio_path and os.path.exists(audio_path):
         import librosa
         try:
-            y, _ = librosa.load(chart.audio_path, sr=22050, mono=True,
+            y, _ = librosa.load(audio_path, sr=22050, mono=True,
                                   duration=chart.duration_sec or None)
             audio_waveform = librosa.feature.rms(y=y, frame_length=256, hop_length=64)[0]
         except Exception as e:
@@ -147,8 +166,18 @@ def edit_chart(
     state = {
         "mode": "navigate", "action_input": "",
         "selected": -1, "n_moves": len(chart.moves),
-        "bpm": chart.bpm,
+        "bpm": chart.bpm, "audio_status": "off",
     }
+
+    def _set_cursor(seconds: float, sync_audio: bool = True) -> None:
+        nonlocal cursor_sec
+        upper = chart.duration_sec or (audio_player.duration_sec if audio_player else 0.0)
+        if upper > 0:
+            cursor_sec = float(np.clip(seconds, 0.0, upper))
+        else:
+            cursor_sec = max(0.0, float(seconds))
+        if sync_audio and audio_player is not None:
+            audio_player.seek(cursor_sec)
 
     def _select_nearest() -> Optional[ChartMove]:
         nonlocal cursor_sec
@@ -163,83 +192,108 @@ def edit_chart(
         )
         return sel
 
-    while True:
-        canvas[:] = 0
-        _draw_timeline(canvas, chart, cursor_sec, state.get("selected", -1), audio_waveform)
-        # Re-validate selected.
-        sel = _select_nearest()
-        state["n_moves"] = len(chart.moves)
-        _draw_hud(canvas, state, ml)
-        cv2.imshow("JustDanceLike - chart editor", canvas)
-        key = cv2.waitKeyEx(0) & 0x00FFFFF  # keep arrow key codes intact
-        if state["mode"] == "input":
-            if key in (0x0D, 0x0A):  # Enter
-                name = state["action_input"].strip()
-                if name and sel is not None:
-                    sel.move_name = name
-                state["action_input"] = ""
-                state["mode"] = "navigate"
-            elif key == 0x08:  # Backspace
-                state["action_input"] = state["action_input"][:-1]
-            elif key == 0x1B or key == ord("q"):
-                state["mode"] = "navigate"
-                state["action_input"] = ""
+    try:
+        while True:
+            if audio_player is not None and audio_player.is_playing:
+                _set_cursor(audio_player.current_time_sec, sync_audio=False)
+
+            canvas[:] = 0
+            _draw_timeline(canvas, chart, cursor_sec, state.get("selected", -1), audio_waveform)
+            # Re-validate selected.
+            sel = _select_nearest()
+            state["n_moves"] = len(chart.moves)
+            if audio_player is None:
+                state["audio_status"] = "off"
             else:
-                ch = chr(key) if 0x20 <= key < 0x7F else ""
-                state["action_input"] += ch
-            continue
+                status = "playing" if audio_player.is_playing else "paused"
+                if audio_player.underflow_count:
+                    status += f" underflow={audio_player.underflow_count}"
+                state["audio_status"] = f"{status} {_frame_to_timecode(cursor_sec)}"
+            _draw_hud(canvas, state, ml)
+            cv2.imshow("JustDanceLike - chart editor", canvas)
+            wait_ms = 30 if audio_player is not None and audio_player.is_playing else 0
+            raw_key = cv2.waitKeyEx(wait_ms)
+            if raw_key < 0:
+                continue
+            key = raw_key & 0x00FFFFF  # keep arrow key codes intact
+            if state["mode"] == "input":
+                if key in (0x0D, 0x0A):  # Enter
+                    name = state["action_input"].strip()
+                    if name and sel is not None:
+                        sel.move_name = name
+                    state["action_input"] = ""
+                    state["mode"] = "navigate"
+                elif key == 0x08:  # Backspace
+                    state["action_input"] = state["action_input"][:-1]
+                elif key == 0x1B or key == ord("q"):
+                    state["mode"] = "navigate"
+                    state["action_input"] = ""
+                else:
+                    ch = chr(key) if 0x20 <= key < 0x7F else ""
+                    state["action_input"] += ch
+                continue
 
-        # Navigate mode keybindings
-        if key == ord("q") or key == 0x1B:
-            break
-        elif key == ord("s"):
-            save_chart(chart, out_path)
-            print(f"Saved chart -> {out_path}")
-        elif key == ord("i"):
-            # Insert a new move at the current cursor.
-            new_move = ChartMove(
-                move_name="reference", beat_sec=cursor_sec,
-                beat_index=int(round(cursor_sec * chart.bpm / 60.0)),
-                scoring_window_sec=0.5, intensity=0.6, label="",
-            )
-            chart.moves.append(new_move)
-            chart.moves.sort(key=lambda m: m.beat_sec)
-        elif key == ord("d"):
-            if sel is not None and state.get("selected", -1) >= 0:
-                chart.moves.pop(state["selected"])
-                state["selected"] = -1
-        elif key == ord("m"):
-            if sel is not None:
-                state["mode"] = "input"
-                state["action_input"] = sel.move_name
-        elif key == ord("w"):
-            if sel is not None:
-                sel.scoring_window_sec = min(2.0, sel.scoring_window_sec + 0.05)
-        elif key == ord("n"):
-            if sel is not None:
-                sel.scoring_window_sec = max(0.05, sel.scoring_window_sec - 0.05)
-        elif key == ord("+") or key == ord("="):
-            if sel is not None and chart.beat_grid is not None:
-                beats = chart.beat_grid_obj().beat_times_sec
-                idx = int(np.argmin(np.abs(beats - sel.beat_sec)))
-                new_idx = min(len(beats) - 1, idx + 1)
-                sel.beat_sec = float(beats[new_idx])
-                sel.beat_index = new_idx
-        elif key == ord("-") or key == ord("_"):
-            if sel is not None and chart.beat_grid is not None:
-                beats = chart.beat_grid_obj().beat_times_sec
-                idx = int(np.argmin(np.abs(beats - sel.beat_sec)))
-                new_idx = max(0, idx - 1)
-                sel.beat_sec = float(beats[new_idx])
-                sel.beat_index = new_idx
-        elif key == 0x250000:  # VK_LEFT
-            cursor_sec = max(0.0, cursor_sec - step_sec)
-        elif key == 0x270000:  # VK_RIGHT
-            cursor_sec = min(chart.duration_sec, cursor_sec + step_sec)
-        elif key == 0x260000:  # VK_UP -> back 1 second
-            cursor_sec = max(0.0, cursor_sec - 1.0)
-        elif key == 0x280000:  # VK_DOWN -> forward 1 second
-            cursor_sec = min(chart.duration_sec, cursor_sec + 1.0)
-
-    cv2.destroyAllWindows()
+            # Navigate mode keybindings
+            if key == ord("q") or key == 0x1B:
+                break
+            elif key == ord(" "):
+                if audio_player is not None:
+                    try:
+                        audio_player.toggle(cursor_sec)
+                    except AudioPlaybackError as e:
+                        print("WARN: audio playback disabled:", e)
+                        audio_player.close()
+                        audio_player = None
+            elif key == ord("s"):
+                save_chart(chart, out_path)
+                print(f"Saved chart -> {out_path}")
+            elif key == ord("i"):
+                # Insert a new move at the current cursor.
+                new_move = ChartMove(
+                    move_name="reference", beat_sec=cursor_sec,
+                    beat_index=int(round(cursor_sec * chart.bpm / 60.0)),
+                    scoring_window_sec=0.5, intensity=0.6, label="",
+                )
+                chart.moves.append(new_move)
+                chart.moves.sort(key=lambda m: m.beat_sec)
+            elif key == ord("d"):
+                if sel is not None and state.get("selected", -1) >= 0:
+                    chart.moves.pop(state["selected"])
+                    state["selected"] = -1
+            elif key == ord("m"):
+                if sel is not None:
+                    state["mode"] = "input"
+                    state["action_input"] = sel.move_name
+            elif key == ord("w"):
+                if sel is not None:
+                    sel.scoring_window_sec = min(2.0, sel.scoring_window_sec + 0.05)
+            elif key == ord("n"):
+                if sel is not None:
+                    sel.scoring_window_sec = max(0.05, sel.scoring_window_sec - 0.05)
+            elif key == ord("+") or key == ord("="):
+                if sel is not None and chart.beat_grid is not None:
+                    beats = chart.beat_grid_obj().beat_times_sec
+                    idx = int(np.argmin(np.abs(beats - sel.beat_sec)))
+                    new_idx = min(len(beats) - 1, idx + 1)
+                    sel.beat_sec = float(beats[new_idx])
+                    sel.beat_index = new_idx
+            elif key == ord("-") or key == ord("_"):
+                if sel is not None and chart.beat_grid is not None:
+                    beats = chart.beat_grid_obj().beat_times_sec
+                    idx = int(np.argmin(np.abs(beats - sel.beat_sec)))
+                    new_idx = max(0, idx - 1)
+                    sel.beat_sec = float(beats[new_idx])
+                    sel.beat_index = new_idx
+            elif key == 0x250000:  # VK_LEFT
+                _set_cursor(cursor_sec - step_sec)
+            elif key == 0x270000:  # VK_RIGHT
+                _set_cursor(cursor_sec + step_sec)
+            elif key == 0x260000:  # VK_UP -> back 1 second
+                _set_cursor(cursor_sec - 1.0)
+            elif key == 0x280000:  # VK_DOWN -> forward 1 second
+                _set_cursor(cursor_sec + 1.0)
+    finally:
+        if audio_player is not None:
+            audio_player.close()
+        cv2.destroyAllWindows()
     return chart
