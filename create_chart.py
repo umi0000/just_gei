@@ -1,0 +1,80 @@
+"""Create a draft Chart for a song's MP3 + an example dance video.
+
+Usage
+-----
+    python create_chart.py \\
+        --song song.mp3 --dance demo_dance.mp4 \\
+        --move-library data/ref_moves \\
+        --out data/charts/song_draft.chart.json
+
+Steps performed:
+  1) Analyze the song: BPM + beat grid + onsets.
+  2) Extract skeletons from the dance video (cached if already done).
+  3) Run AutoChoreographer -> draft Chart.
+  4) Save JSON to --out.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from package.audio import analyze_song
+from package.auto_choreographer import AutoChoreographer
+from package.chart import save_chart
+from package.lib.skeleton_extractor import SkeletonExtractor  # noqa: F401
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Draft a dance chart automatically.")
+    parser.add_argument("--song", required=True, help="Path to song audio (mp3/wav).")
+    parser.add_argument("--dance", required=True, help="Path to reference dance video.")
+    parser.add_argument("--out", required=True, help="Output .chart.json path.")
+    parser.add_argument("--move-library", default=None,
+                        help="Directory with trained MoveTable entries.")
+    parser.add_argument("--title", default="", help="Song title override.")
+    parser.add_argument("--artist", default="", help="Artist override.")
+    parser.add_argument("--downbeats-only", action="store_true", default=True,
+                        help="Only place moves on downbeats (default true).")
+    parser.add_argument("--no-downbeats-only", dest="downbeats_only", action="store_false")
+    parser.add_argument("--min-quantile", type=float, default=0.55,
+                        help="Energy quantile threshold to keep a beat as move.")
+    parser.add_argument("--scoring-window-sec", type=float, default=0.5)
+    parser.add_argument("--exclude-intro-sec", type=float, default=4.0)
+    parser.add_argument("--exclude-outro-sec", type=float, default=4.0)
+    args = parser.parse_args()
+
+    print("Analyzing song:", args.song)
+    beat_grid, onsets = analyze_song(args.song)
+    print(f"  bpm={beat_grid.bpm:.1f}  beats={beat_grid.beat_times_sec.shape[0]}  "
+          f"duration={beat_grid.duration_sec:.2f}s")
+
+    print("Extracting skeleton from dance video:", args.dance)
+    with SkeletonExtractor() as ex:
+        skel, fps = ex.extract_from_video(args.dance)
+    print(f"  got skeleton of shape={skel.shape}  fps={fps:.2f}")
+
+    print("Running auto-choreographer ...")
+    choreographer = AutoChoreographer(beat_grid, args.song,
+                                        song_title=args.title or os.path.basename(args.song),
+                                        song_artist=args.artist)
+    chart = choreographer.choreograph_from_reference(
+        precomputed_skeleton=(skel, fps),
+        min_energy_quantile=args.min_quantile,
+        scoring_window_sec=args.scoring_window_sec,
+        exclude_intro_sec=args.exclude_intro_sec,
+        exclude_outro_sec=args.exclude_outro_sec,
+        use_downbeats_only=args.downbeats_only,
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    save_chart(chart, args.out)
+    print(f"Saved draft chart to {args.out}  ({len(chart.moves)} moves)")
+
+
+if __name__ == "__main__":
+    main()

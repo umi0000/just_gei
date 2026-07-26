@@ -1,0 +1,13 @@
+# just_dance_like runtime dependencies
+#
+# Note: NumPy is pinned <2.1 because librosa 0.11.0 imports numba, and
+# numba 0.60 (the version that ships with that librosa on PyPI as of writing)
+# refuses to load on NumPy >= 2.1.  install `numpy<2.1` first thing on a fresh
+# environment.
+
+numpy>=1.20,<2.1
+mediapipe>=0.10.14
+opencv-python>=4.5
+torch>=1.10
+librosa>=0.11.0
+soundfile>=0.10
