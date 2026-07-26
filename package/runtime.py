@@ -96,6 +96,10 @@ class GameRuntime:
         self.visualize = visualize
         self._roll: List[np.ndarray] = []
         self._start_time = 0.0
+        self._frame_count = 0
+        self._pose_count = 0
+        self._last_skeleton: Optional[np.ndarray] = None
+        self._last_frame_score: Optional[FrameScore] = None
         # Pending moves: index of each ChartMove not yet scored.
         self._pending = list(range(len(chart.moves)))
         # Per-move last evaluated time (to debounce).
@@ -130,9 +134,12 @@ class GameRuntime:
                 # NOTE: SkeletonExtractor.extract_from_video is the heavy API; here we
                 # mimic it for a single frame.
                 skeleton = self._extract_frame_skeleton(frame, frame_index=int(now * 30))
+                self._frame_count += 1
+                self._last_skeleton = skeleton
 
                 # Add to rolling buffer (only frames with valid poses).
                 if skeleton is not None:
+                    self._pose_count += 1
                     self._roll.append(skeleton)
                     if len(self._roll) > self.window_frames:
                         self._roll.pop(0)
@@ -159,6 +166,7 @@ class GameRuntime:
                              and (now - self._last_evaluated[idx]) < 0.1):
                             continue
                         score = self.score_engine.score_move(window, now, mv)
+                        self._last_frame_score = score
                         self.stats.register(score, threshold=self.pass_threshold)
                         self._last_evaluated[idx] = now
                         if not in_window:
@@ -194,12 +202,29 @@ class GameRuntime:
 
     def _draw(self, frame: np.ndarray, now: float) -> None:
         h, w = frame.shape[:2]
+        if self._last_skeleton is not None:
+            frame[:] = self.extractor._draw_skeleton(frame, self._last_skeleton)
+
         # HUD background.
-        cv2.rectangle(frame, (0, 0), (w, 60), (0, 0, 0), -1)
+        cv2.rectangle(frame, (0, 0), (w, 105), (0, 0, 0), -1)
         cv2.putText(frame, f"Score: {int(self.stats.score):>6}  Combo: {self.stats.combo:>3}",
                      (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
         cv2.putText(frame, f"t={now:5.2f}s  move {len(self.stats.judged)}/{self.stats.n_total_moves}",
                      (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
+        pose_ok = self._last_skeleton is not None
+        pose_rate = 100.0 * self._pose_count / max(1, self._frame_count)
+        pose_color = (60, 220, 60) if pose_ok else (60, 60, 255)
+        cv2.putText(frame, f"{'POSE OK' if pose_ok else 'NO POSE'}  "
+                         f"frames={self._pose_count}/{self._frame_count} ({pose_rate:4.1f}%)  "
+                         f"window={len(self._roll)}/{self.window_frames}",
+                    (10, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.5, pose_color, 1, cv2.LINE_AA)
+        if self._last_frame_score is not None:
+            fs = self._last_frame_score
+            verdict = "HIT" if fs.total >= self.pass_threshold else "MISS"
+            cv2.putText(frame, f"last {verdict}: {fs.action}  total={fs.total:.2f}  "
+                             f"sim={fs.similarity:.2f}  beat={fs.beat_score:.2f}",
+                        (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
+
         # Upcoming move preview.
         next_moves = [
             (i, mv) for i, mv in enumerate(self.chart.moves)
@@ -209,7 +234,7 @@ class GameRuntime:
             for k, (i, mv) in enumerate(next_moves):
                 color = (0, 200, 255) if k == 0 else (120, 120, 120)
                 cv2.putText(frame, f"{mv.move_name} @ {_frame_to_timecode(mv.beat_sec)}",
-                            (10, 80 + 25 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                            (10, 130 + 25 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                             color, 1, cv2.LINE_AA)
 
 
