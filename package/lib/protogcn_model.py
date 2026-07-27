@@ -1,27 +1,9 @@
-"""ProtoGCN model: Prototype-based Spatio-Temporal Graph Convolutional Network.
+"""Deterministic motion embeddings and prototype-based action matching.
 
-A lightweight, self-contained implementation of the ProtoGCN concept for
-skeleton-based action recognition. The model embeds a skeleton-sequence
-spatio-temporal graph into a fixed-length descriptor, and one "prototype"
-vector is stored per action class. Classification / match detection is done
-by cosine similarity to the prototypes.
-
-Key design choices for the customizable (small-sample) scenario
----------------------------------------------------------------
-* The backbone is a *randomly initialized* ST-GCN feature extractor. With
-  very few labeled samples per action we don't train the backbone end-to-end;
-  instead we use the network as a stable feature extractor whose parameters
-  can be (optionally) fine-tuned. Each user-labeled example becomes a
-  prototype via :class:`ActionPrototype`.
-* Optionally, multiple prototypes per action are supported: when more than
-  one labeled sample is provided, k-prototype prototypes (k-means) are built.
-
-References
-----------
-- ProtoGCN: Prototype-based Graph Convolutional Network for skeleton-based
-  action recognition (customized lightweight version).
-- Original ST-GCN: Yan, Liu et al., "Spatial Temporal Graph Convolutional
-  Networks for Skeleton-Based Action Recognition" (AAAI 2018).
+The public ``ProtoGCN`` name is retained for compatibility with the rest of
+the project.  Its v3 encoder uses temporal pose, velocity and displacement
+features instead of the former untrained random ST-GCN global average, which
+could not distinguish actions reliably.
 """
 
 from __future__ import annotations
@@ -50,6 +32,10 @@ POSE_EDGES: List[Tuple[int, int]] = [
     (24, 26), (26, 28), (28, 30), (30, 32), (28, 32),
 ]
 NUM_JOINTS = 33
+DEFAULT_MODEL_SEED = 20240724
+ENCODER_VERSION = "motion-descriptor-v3"
+
+DEFAULT_TEMPORAL_BINS = 12
 
 
 def build_adjacency(num_joints: int = NUM_JOINTS,
@@ -134,11 +120,14 @@ class STGCNBlock(nn.Module):
 
 
 class ProtoGCN(nn.Module):
-    """Prototype-based ST-GCN feature extractor for skeleton sequences.
+    """Deterministic motion encoder used by the prototype classifier.
 
-    The network consumes a skeleton sequence of shape (B, T, V, C) and emits
-    a fixed-size embedding of shape (B, embed_dim) by averaging per-frame
-    features along the temporal axis.
+    Earlier versions used an untrained random ST-GCN and globally averaged its
+    output.  That representation collapsed unrelated actions to cosine values
+    near 1.0.  This encoder instead preserves three directly useful signals:
+    temporal pose shape, per-bin velocity and start-to-end displacement.  A
+    seeded random projection keeps the public embedding size configurable while
+    preserving distances between these motion descriptors.
 
     Parameters
     ----------
@@ -158,30 +147,25 @@ class ProtoGCN(nn.Module):
         embed_dim: int = 128,
         num_joints: int = NUM_JOINTS,
         hidden_channels: Tuple[int, ...] = (32, 64, 64),
+        seed: int = DEFAULT_MODEL_SEED,
+        temporal_bins: int = DEFAULT_TEMPORAL_BINS,
     ) -> None:
         super().__init__()
+        del hidden_channels  # retained in the signature for source compatibility
+        self.in_channels = int(in_channels)
         self.num_joints = num_joints
-        self.embed_dim = embed_dim
+        self.embed_dim = int(embed_dim)
+        self.seed = int(seed)
+        self.temporal_bins = int(temporal_bins)
+        self.encoder_version = ENCODER_VERSION
         self.register_buffer("adjacency", build_adjacency(num_joints))
 
-        blocks: List[nn.Module] = []
-        prev_c = in_channels
-        for c in hidden_channels:
-            blocks.append(STGCNBlock(prev_c, c, kernel_size=5, stride=1))
-            prev_c = c
-        self.blocks = nn.ModuleList(blocks)
-        self.head = nn.Linear(prev_c, embed_dim)
-
-        # Initialize weights in a deterministic, stable manner so the
-        # extractor behaves consistently across runs even without training data.
-        for module in self.modules():
-            if isinstance(module, (nn.Conv1d, nn.Linear)):
-                nn.init.kaiming_normal_(module.weight, a=0.1, mode="fan_in")
-                if module.bias is not None:
-                    nn.init.zeros_(module.bias)
-            elif isinstance(module, nn.BatchNorm1d):
-                nn.init.ones_(module.weight)
-                nn.init.zeros_(module.bias)
+        raw_dim = self.num_joints * self.in_channels * (2 * self.temporal_bins)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(self.seed)
+            projection = torch.randn(raw_dim, self.embed_dim, dtype=torch.float32)
+            projection /= max(raw_dim, 1) ** 0.5
+        self.register_buffer("projection", projection)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass.
@@ -198,13 +182,37 @@ class ProtoGCN(nn.Module):
         """
         if x.dim() != 4:
             raise ValueError(f"Expected (B,T,V,C), got shape {tuple(x.shape)}")
-        feat = x.permute(0, 3, 1, 2).contiguous()  # (B, C, T, V)
-        A = self.adjacency.to(feat.device)
-        for block in self.blocks:
-            feat = block(feat, A)  # (B, C_out, T, V)
-        # Mean-pool across both T and V to produce a (B, C_out) descriptor.
-        feat = feat.mean(dim=(2, 3))
-        emb = self.head(feat)  # (B, embed_dim)
+        if x.shape[2] != self.num_joints or x.shape[3] != self.in_channels:
+            raise ValueError(
+                f"Expected V={self.num_joints}, C={self.in_channels}; got {tuple(x.shape)}"
+            )
+        batch = x.shape[0]
+        channels = self.num_joints * self.in_channels
+        flattened = x.reshape(batch, x.shape[1], channels).transpose(1, 2)
+        sampled = F.interpolate(
+            flattened,
+            size=self.temporal_bins,
+            mode="linear",
+            align_corners=True,
+        ).transpose(1, 2)
+
+        centered = sampled - sampled.mean(dim=1, keepdim=True)
+        velocity = sampled[:, 1:] - sampled[:, :-1]
+        displacement = sampled[:, -1] - sampled[:, 0]
+
+        def normalized_block(value: torch.Tensor) -> torch.Tensor:
+            value = value.flatten(start_dim=1)
+            return F.normalize(value, p=2, dim=1)
+
+        descriptor = torch.cat(
+            [
+                normalized_block(centered),
+                normalized_block(velocity),
+                normalized_block(displacement),
+            ],
+            dim=1,
+        )
+        emb = descriptor @ self.projection.to(descriptor.dtype)
         emb = F.normalize(emb, p=2, dim=1)
         return emb
 
@@ -212,7 +220,7 @@ class ProtoGCN(nn.Module):
     def embed(self, x: np.ndarray, device: Optional[torch.device] = None) -> np.ndarray:
         """Convenience: numpy in, numpy out (B, embed_dim)."""
         self.eval()
-        device = device or next(self.parameters()).device
+        device = device or self.projection.device
         t = torch.from_numpy(np.ascontiguousarray(x)).float().to(device)
         emb = self.forward(t)
         return emb.cpu().numpy()

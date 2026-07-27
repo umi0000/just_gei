@@ -20,14 +20,13 @@ import argparse
 import os
 import sys
 
-import numpy as np
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from package.audio import analyze_song
 from package.auto_choreographer import AutoChoreographer
 from package.chart import save_chart
 from package.lib.skeleton_extractor import SkeletonExtractor  # noqa: F401
+from package.move_tables import load_move_library
 
 
 def main() -> None:
@@ -45,9 +44,36 @@ def main() -> None:
     parser.add_argument("--min-quantile", type=float, default=0.55,
                         help="Energy quantile threshold to keep a beat as move.")
     parser.add_argument("--scoring-window-sec", type=float, default=0.5)
+    parser.add_argument(
+        "--detection-threshold", type=float, default=None,
+        help="Override per-move calibrated similarity thresholds.",
+    )
+    parser.add_argument("--detection-hop-sec", type=float, default=0.10)
+    parser.add_argument(
+        "--detection-cooldown-sec", type=float, default=None,
+        help="Minimum time between detected actions (default: reference duration).",
+    )
     parser.add_argument("--exclude-intro-sec", type=float, default=4.0)
     parser.add_argument("--exclude-outro-sec", type=float, default=4.0)
     args = parser.parse_args()
+
+    move_library = None
+    model = None
+    if args.move_library:
+        move_library = load_move_library(args.move_library)
+        if not move_library.moves:
+            parser.error(f"Move library is empty: {args.move_library}")
+        try:
+            model = move_library.create_model()
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(
+            "Trained moves:",
+            ", ".join(
+                f"{name}(threshold={move.match_threshold:.3f})"
+                for name, move in move_library.moves.items()
+            ),
+        )
 
     print("Analyzing song:", args.song)
     beat_grid, onsets = analyze_song(args.song)
@@ -70,10 +96,20 @@ def main() -> None:
         exclude_intro_sec=args.exclude_intro_sec,
         exclude_outro_sec=args.exclude_outro_sec,
         use_downbeats_only=args.downbeats_only,
+        move_library=move_library,
+        model=model,
+        detection_hop_sec=args.detection_hop_sec,
+        detection_threshold=args.detection_threshold,
+        detection_cooldown_sec=args.detection_cooldown_sec,
     )
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     save_chart(chart, args.out)
-    print(f"Saved draft chart to {args.out}  ({len(chart.moves)} moves)")
+    mode = "trained-action detection" if move_library is not None else "energy draft"
+    counts = {}
+    for move in chart.moves:
+        counts[move.move_name] = counts.get(move.move_name, 0) + 1
+    print(f"Saved chart to {args.out}  ({len(chart.moves)} moves, mode={mode})")
+    print("  detected:", counts or "(none)")
 
 
 if __name__ == "__main__":

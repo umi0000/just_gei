@@ -11,7 +11,7 @@
 - 可以用 OpenCV 编辑谱面、改动作名、调整命中窗口。
 - 可以在编辑器和游玩运行时直接播放谱面引用的音乐。
 - 可以打开摄像头实时识别人体 Pose，并按音乐时间打分。
-- ProtoGCN 目前是随机初始化但确定性的特征提取器，没有加载大型预训练权重。
+- 动作编码器使用确定性的姿态、速度和位移描述；动作库会记录编码器版本和参数。
 
 ## 运行原理
 
@@ -175,6 +175,16 @@ python play_chart.py --chart data/charts/song.chart.json --move-library data/ref
 
 按 `q` 或 `Esc` 退出。
 
+旧版动作库只有随机模型生成的 embedding，没有保存当时的模型参数，无法可靠迁移。
+如果运行时提示 `Legacy move library`，需要用原来的标注片段重训一次：
+
+```bash
+python train_moves.py data/ref_moves --override \
+  --add start demos/i_know.mp4 IN OUT "longmao_start"
+```
+
+把 `IN`、`OUT` 替换成原来训练 `start` 时使用的骨骼帧范围。
+
 本地样例有一个需要注意的点：谱面里的动作名必须和动作库里的名字一致。
 例如谱面里如果是 `reference`，但 `data/ref_moves/` 里只有
 `start.movetab.npz`，运行时仍会识别人体，但相似度会按缺少参考动作处理，
@@ -233,10 +243,15 @@ python train_moves.py data/ref_moves \
 
 常用参数：
 
-- `--embed-dim 128`：ProtoGCN embedding 维度。训练和游玩时要一致。
+- `--embed-dim 128`：embedding 维度；会写入动作库清单。
 - `--target-len 60`：每个动作统一采样到多少帧。
 - `--in-channels 2`：默认只使用归一化后的 x/y 坐标。
+- `--match-threshold 0.78`：动作检测的最低基础相似度。
+- `--threshold-margin 0.03`：检测阈值高于背景相似度的安全余量。
 - `--override`：不合并旧动作库，直接重建。谨慎使用。
+
+训练时会把同一来源视频中未标注的片段当成背景负样本，自动校准每个动作的
+检测阈值。可用 `--no-auto-background` 关闭，但只有一个动作类别时不建议关闭。
 
 建议：
 
@@ -254,6 +269,7 @@ python train_moves.py data/ref_moves \
 python create_chart.py \
   --song song.mp3 \
   --dance demos/full_reference_dance.mp4 \
+  --move-library data/ref_moves \
   --out data/charts/song.chart.json \
   --title "Song Title" \
   --artist "Artist"
@@ -263,17 +279,20 @@ python create_chart.py \
 
 - 用 `librosa` 估计 BPM 和 beat grid。
 - 用 MediaPipe 从参考舞蹈视频里提取骨架。
-- 计算每个拍点附近的动作能量。
-- 选出动作能量较高的拍点，生成 `ChartMove`。
+- 按每个训练动作的真实时长滑动扫描完整参考视频。
+- 同时比较正常和镜像姿态，拒绝低于动作阈值的窗口。
+- 对连续重复命中做时间去重，再吸附到歌曲拍点并写入真实动作名。
 
-重要限制：当前代码虽然有 `--move-library` 参数，但自动制谱并没有真正用动作库
-去匹配动作名。自动生成的动作名默认是 `reference`。所以这一步生成的是草稿，
-还需要下一步在编辑器里把动作重命名为动作库中存在的名字。
+不传 `--move-library` 时才会进入旧的能量草稿模式；该模式只生成名为
+`reference` 的候选点，需要手工编辑。
 
 常用参数：
 
 - `--no-downbeats-only`：默认只在每 4 拍的强拍上放动作；加这个参数后可以在所有拍点放动作。
 - `--min-quantile 0.55`：动作能量阈值。越高，生成的动作越少。
+- `--detection-threshold 0.85`：临时覆盖动作库中校准好的检测阈值。
+- `--detection-hop-sec 0.1`：动作扫描步长，越小越精确但越慢。
+- `--detection-cooldown-sec 1.5`：覆盖自动去重间隔；默认使用动作自身时长。
 - `--scoring-window-sec 0.5`：命中窗口半宽，`0.5` 表示目标时间前后 0.5 秒内都可判定。
 - `--exclude-intro-sec 4.0`：开头多少秒不生成动作。
 - `--exclude-outro-sec 4.0`：结尾多少秒不生成动作。
@@ -284,6 +303,7 @@ python create_chart.py \
 python create_chart.py \
   --song song.mp3 \
   --dance demos/full_reference_dance.mp4 \
+  --move-library data/ref_moves \
   --out data/charts/song_dense.chart.json \
   --no-downbeats-only \
   --min-quantile 0.35 \
@@ -331,7 +351,7 @@ q / Esc     退出
 
 修谱时最重要的事：
 
-- 把自动生成的 `reference` 改成动作库中真实存在的名字。
+- 检查自动检测是否有漏检或误检；能量草稿模式下还要重命名 `reference`。
 - 动作名大小写要完全一致。
 - 觉得判定太严就按 `w` 放宽窗口。
 - 觉得判定太松就按 `n` 收窄窗口。
@@ -364,10 +384,9 @@ python play_chart.py \
 常用参数：
 
 - `--cam 0`：摄像头编号。
-- `--window-frames 60`：用于识别动作的滚动窗口长度。
+- `--window-frames 60`：姿态缓存的基础容量；动作窗口按实际秒数截取。
 - `--pass-threshold 0.5`：总分达到多少算 HIT。
-- `--embed-dim 128`：必须和训练动作库时保持一致。
-- `--in-channels 2`：必须和训练动作库时保持一致。
+- `--embed-dim`、`--in-channels`、`--model-seed`：仅用于兼容性检查；实际值从动作库清单读取。
 - `--max-seconds 10`：运行指定秒数后自动退出，方便调试。
 - `--no-audio`：关闭内置音乐播放，退回无声计时模式。
 - `--audio-volume 1.0`：音乐音量倍率。
@@ -429,21 +448,20 @@ python play_chart.py \
 每次判定一个谱面动作时，程序会计算：
 
 ```text
-FrameScore.total = w_s * similarity + w_b * beat_score + w_t * trajectory_score
-
-w_s = 0.60
-w_b = 0.25
-w_t = 0.15
+pose_quality = normalize(0.60 * similarity + 0.15 * trajectory_score)
+timing_gate = 0.25 + 0.75 * beat_score
+FrameScore.total = pose_quality * timing_gate
 ```
 
 含义：
 
 - `similarity`：玩家最近动作窗口和参考动作原型的余弦相似度。
 - `beat_score`：当前时间离目标节拍越近越高。
-- `trajectory_score`：轨迹一致性；当前运行时没有传入参考轨迹时默认为 1.0。
+- `trajectory_score`：玩家轨迹和动作库中原始参考序列的方向一致性。
 - `pass_threshold`：默认 `0.5`。`total >= pass_threshold` 算 HIT，否则 MISS。
 
-如果谱面中的动作名在动作库里找不到，`similarity` 会是 0。
+每个谱面动作会在整个命中窗口内多次观察，但只用最高分结算一次。窗口边缘的
+`timing_gate` 最高只有 0.25，不能再靠姿态分直接命中。谱面动作名不存在时总分为 0。
 
 ## 常见问题
 
@@ -488,7 +506,8 @@ just_dance_like/models/pose_landmarker.task
 通常是以下原因之一：
 
 - 谱面里的 `move_name` 不在动作库里。
-- 训练动作库和游玩时的 `--embed-dim` 或 `--in-channels` 不一致。
+- 当前动作库是旧格式，尚未用 `--override` 重训。
+- 自动校准的动作阈值过高，或者训练视频中未标注区域其实也包含该动作。
 - 参考动作视频和玩家动作差异太大。
 - 训练片段截取范围不准，里面包含了太多无关动作。
 - 音乐播放设备不可用，程序退回了无声计时模式，开始时间没有对齐。
@@ -565,11 +584,11 @@ New-Item -ItemType Directory -Force .cache\matplotlib
 $env:MPLCONFIGDIR = "$PWD\.cache\matplotlib"
 ```
 
-### `create_chart.py --move-library` 为什么没有自动识别动作名？
+### `create_chart.py --move-library` 检测出太多或太少动作怎么办？
 
-这是当前代码的限制。`create_chart.py` 接收这个参数，但
-`AutoChoreographer` 目前只根据动作能量决定哪里放动作，并没有把每个动作
-自动分类成动作库中的名称。因此需要在 `edit_chart.py` 里手动把动作名改正确。
+先检查训练的 `IN/OUT` 是否只覆盖一个完整动作。误检较多时提高
+`--detection-threshold` 或 `--detection-cooldown-sec`；漏检时小幅降低阈值。
+更稳妥的做法是给同一动作添加多个样本，并保留自动背景校准。
 
 ## 开发验证
 
@@ -594,9 +613,9 @@ python test_pipeline.py
 
 ## 已知限制
 
-- 自动制谱目前只生成候选动作时间，不自动给动作分类。
+- 单样本原型识别仍依赖训练片段质量；复杂舞蹈建议每个动作录制多个样本。
 - Beat grid 是单 BPM，不处理整首歌中的复杂变速。
-- ProtoGCN 没有加载预训练权重，动作识别更适合作为原型验证。
+- 当前是轻量确定性运动描述器，不是大规模预训练动作模型。
 - 只支持单人姿态；多人同屏时默认取 MediaPipe 返回的第一个人。
 
 ## License

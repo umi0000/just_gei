@@ -83,6 +83,7 @@ class GameRuntime:
         self.chart = chart
         self.move_library = move_library
         self.model = model
+        self.move_library.validate_model(model)
         self.cam_index = cam_index
         self.window_frames = window_frames
         self.pass_threshold = pass_threshold
@@ -91,9 +92,8 @@ class GameRuntime:
         self.score_engine = ScoreEngine(
             chart=chart, move_library=move_library, model=model,
             weights=weights, pass_threshold=pass_threshold,
-            target_len=model.embed_dim if hasattr(model, "embed_dim") else 128,
-            # Use dummy in_channels=2 since ProtoGCN was built with that by default.
-            in_channels=2,
+            target_len=move_library.target_len,
+            in_channels=move_library.in_channels,
         )
         self.stats = GameStats()
         self.stats.reset(len(chart.moves))
@@ -103,7 +103,7 @@ class GameRuntime:
         self.audio_device = audio_device
         self._audio_player: Optional[AudioPlayer] = None
         self._audio_status = "off"
-        self._roll: List[np.ndarray] = []
+        self._roll: List[Tuple[float, np.ndarray]] = []
         self._start_time = 0.0
         self._frame_count = 0
         self._pose_count = 0
@@ -113,6 +113,12 @@ class GameRuntime:
         self._pending = list(range(len(chart.moves)))
         # Per-move last evaluated time (to debounce).
         self._last_evaluated: dict = {}
+        self._best_scores: dict[int, FrameScore] = {}
+        longest_move = max(
+            (move.duration_sec for move in move_library.moves.values()),
+            default=move_library.target_len / 30.0,
+        )
+        self._buffer_duration_sec = max(1.0, longest_move + 0.5)
 
     def close(self) -> None:
         if self._audio_player is not None:
@@ -155,41 +161,9 @@ class GameRuntime:
                 # Add to rolling buffer (only frames with valid poses).
                 if skeleton is not None:
                     self._pose_count += 1
-                    self._roll.append(skeleton)
-                    if len(self._roll) > self.window_frames:
-                        self._roll.pop(0)
+                    self._append_pose(now, skeleton)
 
-                # Evaluate any pending ChartMove whose scoring window is "now"
-                # (the player should be hitting it at this moment).
-                if len(self._roll) >= 5:
-                    window = np.stack(self._roll, axis=0)
-                    next_pending = []
-                    for idx in self._pending:
-                        mv = self.chart.moves[idx]
-                        # Skip if we're still before the window's hit - which means
-                        # we're缺血 within scoring_window_sec ahead of the target hit.
-                        if now < mv.beat_sec - mv.scoring_window_sec:
-                            next_pending.append(idx)
-                            continue
-                        # If we're already past the window, judge with whatever
-                        # we have right now.
-                        in_window = now <= mv.beat_sec + mv.scoring_window_sec
-                        # Only judge at the moment of the beat (so the player has
-                        # the full window to play the move), to avoid duplicate
-                        # judging we throttle:
-                        if (idx in self._last_evaluated
-                             and (now - self._last_evaluated[idx]) < 0.1):
-                            continue
-                        score = self.score_engine.score_move(window, now, mv)
-                        self._last_frame_score = score
-                        self.stats.register(score, threshold=self.pass_threshold)
-                        self._last_evaluated[idx] = now
-                        if not in_window:
-                            # Past the window -> this move is done.
-                            continue
-                        # Still in window -> allow re-judge next iteration.
-                        next_pending.append(idx)
-                    self._pending = next_pending
+                self._update_scoring(now)
 
                 if self.visualize:
                     self._draw(frame, now)
@@ -216,6 +190,68 @@ class GameRuntime:
             return self.extractor._extract_frame(frame, 30.0, frame_index)
         except Exception:
             return None
+
+    def _append_pose(self, now: float, skeleton: np.ndarray) -> None:
+        self._roll.append((float(now), skeleton))
+        cutoff = now - self._buffer_duration_sec
+        self._roll = [(timestamp, pose) for timestamp, pose in self._roll if timestamp >= cutoff]
+        max_frames = max(self.window_frames * 3, self.move_library.target_len * 2)
+        if len(self._roll) > max_frames:
+            self._roll = self._roll[-max_frames:]
+
+    def _window_for_move(self, now: float, move: ChartMove) -> Optional[np.ndarray]:
+        table = self.move_library.moves.get(move.move_name)
+        duration = (
+            table.duration_sec
+            if table is not None
+            else self.move_library.target_len / 30.0
+        )
+        poses = [pose for timestamp, pose in self._roll if now - duration <= timestamp <= now]
+        if len(poses) < 5:
+            return None
+        return np.stack(poses, axis=0)
+
+    def _update_scoring(self, now: float) -> None:
+        """Evaluate throughout each hit window and register its best score once."""
+        next_pending = []
+        for idx in self._pending:
+            move = self.chart.moves[idx]
+            window_start = move.beat_sec - move.scoring_window_sec
+            window_end = move.beat_sec + move.scoring_window_sec
+            if now < window_start:
+                next_pending.append(idx)
+                continue
+
+            if now <= window_end:
+                next_pending.append(idx)
+                last_evaluated = self._last_evaluated.get(idx)
+                if last_evaluated is not None and now - last_evaluated < 0.1:
+                    continue
+                window = self._window_for_move(now, move)
+                if window is None:
+                    continue
+                score = self.score_engine.score_move(window, now, move)
+                self._last_evaluated[idx] = now
+                self._last_frame_score = score
+                previous = self._best_scores.get(idx)
+                if previous is None or score.total > previous.total:
+                    self._best_scores[idx] = score
+                continue
+
+            best = self._best_scores.pop(idx, None)
+            if best is None:
+                best = FrameScore(
+                    similarity=0.0,
+                    beat_error_sec=move.scoring_window_sec,
+                    beat_score=0.0,
+                    trajectory_score=0.0,
+                    total=0.0,
+                    action=move.move_name,
+                )
+            self._last_frame_score = best
+            self.stats.register(best, threshold=self.pass_threshold)
+            self._last_evaluated.pop(idx, None)
+        self._pending = next_pending
 
     def _start_audio(self) -> None:
         self._audio_status = "off"
@@ -292,13 +328,14 @@ class GameRuntime:
         pose_color = (60, 220, 60) if pose_ok else (60, 60, 255)
         cv2.putText(frame, f"{'POSE OK' if pose_ok else 'NO POSE'}  "
                          f"frames={self._pose_count}/{self._frame_count} ({pose_rate:4.1f}%)  "
-                         f"window={len(self._roll)}/{self.window_frames}",
+                         f"window={len(self._roll)} poses",
                     (10, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.5, pose_color, 1, cv2.LINE_AA)
         if self._last_frame_score is not None:
             fs = self._last_frame_score
             verdict = "HIT" if fs.total >= self.pass_threshold else "MISS"
-            cv2.putText(frame, f"last {verdict}: {fs.action}  total={fs.total:.2f}  "
-                             f"sim={fs.similarity:.2f}  beat={fs.beat_score:.2f}",
+            detected = fs.detected_action or "unknown"
+            cv2.putText(frame, f"last {verdict}: expected={fs.action} detected={detected}  "
+                             f"total={fs.total:.2f} sim={fs.similarity:.2f} beat={fs.beat_score:.2f}",
                         (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
 
         # Upcoming move preview.

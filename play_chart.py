@@ -20,8 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from package.chart import load_chart
 from package.audio_playback import list_output_devices
-from package.lib.protogcn_model import ProtoGCN
-from package.move_tables import MoveLibrary, load_move_library
+from package.move_tables import load_move_library
 from package.runtime import GameRuntime
 
 
@@ -33,8 +32,15 @@ def main() -> None:
     parser.add_argument("--cam", type=int, default=0, help="Webcam index (0 default).")
     parser.add_argument("--window-frames", type=int, default=60)
     parser.add_argument("--pass-threshold", type=float, default=0.5)
-    parser.add_argument("--embed-dim", type=int, default=128)
-    parser.add_argument("--in-channels", type=int, default=2, choices=[2, 3])
+    parser.add_argument(
+        "--embed-dim", type=int, default=None,
+        help="Optional compatibility check; the library manifest is authoritative.",
+    )
+    parser.add_argument(
+        "--in-channels", type=int, default=None, choices=[2, 3],
+        help="Optional compatibility check; the library manifest is authoritative.",
+    )
+    parser.add_argument("--model-seed", type=int, default=None)
     parser.add_argument("--max-seconds", type=float, default=None,
                         help="Stop loop after this many seconds (debugging).")
     parser.add_argument("--no-audio", action="store_true",
@@ -66,10 +72,32 @@ def main() -> None:
     print("Loading move library:", args.move_library)
     lib = load_move_library(args.move_library)
     if not lib.moves:
-        print("  WARNING: move library is empty; scoring will report 0 similarity.")
+        parser.error("Move library is empty; no chart action can be scored.")
     print("   moves:", lib.list_moves())
 
-    model = ProtoGCN(in_channels=args.in_channels, embed_dim=args.embed_dim)
+    checks = {
+        "embed_dim": args.embed_dim,
+        "in_channels": args.in_channels,
+        "model_seed": args.model_seed,
+    }
+    mismatches = [
+        f"{key}={value} (library has {getattr(lib, key)})"
+        for key, value in checks.items()
+        if value is not None and value != getattr(lib, key)
+    ]
+    if mismatches:
+        parser.error("Runtime options do not match the move library: " + ", ".join(mismatches))
+    try:
+        model = lib.create_model()
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    missing = sorted({move.move_name for move in chart.moves} - set(lib.moves))
+    if missing:
+        print(
+            "  WARNING: chart actions missing from the library:", ", ".join(missing),
+            "(these entries will always miss)",
+        )
 
     print("Starting runtime... press q/Esc to quit.")
     runtime = GameRuntime(chart=chart, move_library=lib, model=model,

@@ -15,6 +15,13 @@ import numpy as np
 
 NUM_LANDMARKS = 33
 
+LEFT_RIGHT_PAIRS = (
+    (1, 4), (2, 5), (3, 6), (7, 8),
+    (9, 10), (11, 12), (13, 14), (15, 16),
+    (17, 18), (19, 20), (21, 22), (23, 24),
+    (25, 26), (27, 28), (29, 30), (31, 32),
+)
+
 
 def normalize_skeleton(sequence: np.ndarray) -> np.ndarray:
     """Normalize a skeleton sequence to a standardized coordinate system.
@@ -131,3 +138,21 @@ def preprocess_for_model(sequence: np.ndarray, target_len: int = 60, in_channels
     else:
         raise ValueError("in_channels must be 2 or 3")
     return np.ascontiguousarray(seq, dtype=np.float32)
+
+
+def mirror_preprocessed_sequence(sequence: np.ndarray) -> np.ndarray:
+    """Mirror a hip-centered, preprocessed MediaPipe pose sequence.
+
+    Horizontal coordinates are reflected and semantic left/right landmark
+    indices are swapped.  Comparing both orientations makes webcam mirroring
+    independent from how the reference video was encoded.
+    """
+    if sequence.ndim != 3 or sequence.shape[1] != NUM_LANDMARKS:
+        raise ValueError(f"Expected (T, {NUM_LANDMARKS}, C), got {sequence.shape}")
+    mirrored = np.asarray(sequence, dtype=np.float32).copy()
+    mirrored[..., 0] *= -1.0
+    source = mirrored.copy()
+    for left, right in LEFT_RIGHT_PAIRS:
+        mirrored[:, left] = source[:, right]
+        mirrored[:, right] = source[:, left]
+    return np.ascontiguousarray(mirrored, dtype=np.float32)

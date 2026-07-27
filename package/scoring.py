@@ -24,10 +24,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from .lib.skeleton_extractor import SkeletonExtractor
-from .lib.dataset import normalize_skeleton, pad_or_sample_sequence, preprocess_for_model
+from .lib.dataset import preprocess_for_model
 from .lib.protogcn_model import ProtoGCN
 from .chart import Chart, ChartMove
-from .move_tables import MoveTable, MoveLibrary
+from .move_tables import MoveTable, MoveLibrary, embed_sequence_variants
 
 
 @dataclass
@@ -40,6 +40,8 @@ class FrameScore:
     trajectory_score: float
     total: float
     action: str = ""
+    detected_action: str = ""
+    detected_similarity: float = 0.0
 
     def as_tuple(self) -> Tuple[float, float, float, float, float, str]:
         return (self.similarity, self.beat_error_sec, self.beat_score,
@@ -114,35 +116,68 @@ class ScoreEngine:
         -------
         FrameScore
         """
-        if move.move_name not in self.library.moves:
-            # Missing reference move: treat as unknown -> similarity 0.
-            sim = 0.0
-            mt = None
-        else:
-            mt: MoveTable = self.library.moves[move.move_name]
-            # Pre-process & embed.
-            sample = preprocess_for_model(skeleton_window, target_len=self.target_len,
-                                            in_channels=self.in_channels)
-            emb = self.model.embed(sample[None, ...])[0]
+        variants = None
+        embeddings = None
+        detected_action = ""
+        detected_similarity = 0.0
+        if self.library.moves:
+            variants, embeddings = embed_sequence_variants(
+                skeleton_window,
+                self.model,
+                self.target_len,
+                self.in_channels,
+            )
+            ranked = self.library.match(embeddings)
+            if ranked:
+                detected_action, detected_similarity = ranked[0]
             self._last_window = skeleton_window
-            self._last_embedding = emb
-            sim = mt.best_similarity(emb)
+            self._last_embedding = embeddings[0]
+
+        mt: Optional[MoveTable] = self.library.moves.get(move.move_name)
+        proto_idx = -1
+        query_idx = 0
+        if mt is None or embeddings is None:
+            sim = 0.0
+        else:
+            proto_idx, query_idx, sim = mt.best_match_indices(embeddings)
         # Beat timing error -> score.
         beat_err = abs(played_time_sec - move.beat_sec)
         if move.scoring_window_sec <= 0.0001:
             beat_err = min(beat_err, move.scoring_window_sec)
         bend_score = max(0.0, 1.0 - beat_err / max(move.scoring_window_sec, 1e-6))
 
-        # Trajectory consistency: optional.
-        if reference_trajectory is None:
-            traj_score = 1.0
-        else:
+        # Use the retained prototype trajectory when available.  Missing
+        # trajectory data is excluded instead of granting a free perfect score.
+        trajectory_available = reference_trajectory is not None
+        player_for_trajectory = skeleton_window
+        if (
+            reference_trajectory is None
+            and mt is not None
+            and variants is not None
+            and 0 <= proto_idx < len(mt.prototype_sequences)
+        ):
+            reference_trajectory = trajectory_from_skeleton(mt.prototype_sequences[proto_idx])
+            player_for_trajectory = variants[query_idx]
+            trajectory_available = True
+        if trajectory_available:
             traj_score = _trajectory_consistency(
-                skeleton_window, reference_trajectory
+                player_for_trajectory, reference_trajectory
             )
+        else:
+            traj_score = 0.0
 
-        weights = self.weights
-        total = float(weights[0] * sim + weights[1] * bend_score + weights[2] * traj_score)
+        motion_weight = float(self.weights[0])
+        trajectory_weight = float(self.weights[2]) if trajectory_available else 0.0
+        motion_denominator = motion_weight + trajectory_weight
+        pose_quality = (
+            (motion_weight * sim + trajectory_weight * traj_score) / motion_denominator
+            if motion_denominator > 0
+            else 0.0
+        )
+        # A perfect action at the very edge of its timing window must still miss;
+        # otherwise the old additive score allowed completely off-beat hits.
+        timing_gate = 0.25 + 0.75 * bend_score
+        total = float(np.clip(pose_quality * timing_gate, 0.0, 1.0))
         return FrameScore(
             similarity=float(sim),
             beat_error_sec=float(beat_err),
@@ -150,6 +185,8 @@ class ScoreEngine:
             trajectory_score=float(traj_score),
             total=total,
             action=move.move_name,
+            detected_action=detected_action,
+            detected_similarity=float(detected_similarity),
         )
 
     # ------------------------------------------------------------------

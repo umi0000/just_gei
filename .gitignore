@@ -68,6 +68,7 @@ models/*.task
 
 # Trained libraries
 data/ref_moves/*.movetab.npz
+data/ref_moves/move_library.json
 data/moves/
 data/prototypes/
 
