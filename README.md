@@ -277,7 +277,8 @@ python create_chart.py \
 
 输出是一个 JSON 谱面文件。自动制谱会做这些事：
 
-- 用 `librosa` 估计 BPM 和 beat grid。
+- 用 `librosa` 估计 BPM；如果提供 `--beat-offset-sec`，拍点按
+  `offset + n * 60 / bpm` 生成规则 beat grid。
 - 用 MediaPipe 从参考舞蹈视频里提取骨架。
 - 按每个训练动作的真实时长滑动扫描完整参考视频。
 - 同时比较正常和镜像姿态，拒绝低于动作阈值的窗口。
@@ -289,6 +290,8 @@ python create_chart.py \
 常用参数：
 
 - `--no-downbeats-only`：默认只在每 4 拍的强拍上放动作；加这个参数后可以在所有拍点放动作。
+- `--beat-offset-sec 0.5`：第一拍 offset，单位秒。提供后使用规则拍点：
+  `offset + n * 60 / bpm`。
 - `--min-quantile 0.55`：动作能量阈值。越高，生成的动作越少。
 - `--detection-threshold 0.85`：临时覆盖动作库中校准好的检测阈值。
 - `--detection-hop-sec 0.1`：动作扫描步长，越小越精确但越慢。

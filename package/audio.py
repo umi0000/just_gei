@@ -3,7 +3,8 @@
 Built on top of librosa's tempo/onset utilities. The output is a small
 :class:`BeatGrid` (constant BPM, beat timestamps) plus a sorted list of onset
 times for sections where the BPM grid is too sparse (instrumentals, free
-sections). All times in seconds.
+sections). All times in seconds. When a beat offset is provided, the beat grid
+uses a deterministic ``offset + n * 60 / bpm`` timeline.
 """
 
 from __future__ import annotations
@@ -87,6 +88,7 @@ def analyze_song(
     sr: int = 22050,
     max_bpm: float = 250.0,
     min_bpm: float = 60.0,
+    beat_offset_sec: Optional[float] = None,
 ) -> Tuple[BeatGrid, np.ndarray]:
     """Analyze an audio file and return (BeatGrid, onsets_sec).
 
@@ -102,6 +104,9 @@ def analyze_song(
         the estimator and clamp the resulting tempo into ``[min_bpm, max_bpm]``
         after the call (halving/doubling as needed) to keep the contract
         stable.
+    beat_offset_sec : float, optional
+        If provided, generate beat times from ``offset + n * 60 / bpm`` using
+        the estimated BPM instead of librosa's per-beat timestamps.
 
     Returns
     -------
@@ -128,7 +133,14 @@ def analyze_song(
         tempo /= 2.0
     while tempo > 0 and tempo < min_bpm:
         tempo *= 2.0
-    beat_times = librosa.frames_to_time(beat_frames, sr=sr_loaded)
+    if beat_offset_sec is None:
+        beat_times = librosa.frames_to_time(beat_frames, sr=sr_loaded)
+    else:
+        beat_times = regular_beat_times(
+            bpm=tempo,
+            offset_sec=float(beat_offset_sec),
+            duration_sec=duration,
+        )
 
     # Onset envelope peak times (used by the auto-choreographer to find
     # energetic sections even when the beat grid is steady).
@@ -141,6 +153,24 @@ def analyze_song(
     grid = BeatGrid(bpm=tempo, beat_times_sec=beat_times.astype(np.float64),
                     duration_sec=duration)
     return grid, onset_times.astype(np.float64)
+
+
+def regular_beat_times(bpm: float, offset_sec: float, duration_sec: float) -> np.ndarray:
+    """Generate a regular beat timeline: offset + n * 60 / bpm.
+
+    Beats outside [0, duration_sec] are excluded, so negative offsets are
+    supported while the persisted grid remains inside the song timeline.
+    """
+    bpm = float(bpm)
+    if bpm <= 0:
+        return np.empty((0,), dtype=np.float64)
+    interval = 60.0 / bpm
+    start_n = int(np.ceil((0.0 - float(offset_sec)) / interval))
+    end_n = int(np.floor((float(duration_sec) - float(offset_sec)) / interval))
+    if end_n < start_n:
+        return np.empty((0,), dtype=np.float64)
+    indices = np.arange(start_n, end_n + 1, dtype=np.float64)
+    return (float(offset_sec) + indices * interval).astype(np.float64)
 
 
 def load_beat_grid_from_dict(d: dict) -> BeatGrid:

@@ -38,6 +38,13 @@ def main() -> None:
                         help="Directory with trained MoveTable entries.")
     parser.add_argument("--title", default="", help="Song title override.")
     parser.add_argument("--artist", default="", help="Artist override.")
+    parser.add_argument(
+        "--beat-offset-sec",
+        type=float,
+        default=None,
+        help="First beat offset in seconds. When provided, beat times are "
+             "generated as offset + n * 60 / bpm using the estimated BPM.",
+    )
     parser.add_argument("--downbeats-only", action="store_true", default=True,
                         help="Only place moves on downbeats (default true).")
     parser.add_argument("--no-downbeats-only", dest="downbeats_only", action="store_false")
@@ -76,9 +83,11 @@ def main() -> None:
         )
 
     print("Analyzing song:", args.song)
-    beat_grid, onsets = analyze_song(args.song)
+    beat_grid, onsets = analyze_song(args.song, beat_offset_sec=args.beat_offset_sec)
     print(f"  bpm={beat_grid.bpm:.1f}  beats={beat_grid.beat_times_sec.shape[0]}  "
           f"duration={beat_grid.duration_sec:.2f}s")
+    if args.beat_offset_sec is not None:
+        print(f"  beat_offset={args.beat_offset_sec:.3f}s  regular_grid=on")
 
     print("Extracting skeleton from dance video:", args.dance)
     with SkeletonExtractor() as ex:

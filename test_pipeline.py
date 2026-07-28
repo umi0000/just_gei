@@ -26,7 +26,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from package.audio import BeatGrid
+from package.audio import BeatGrid, regular_beat_times
 from package.audio_playback import output_sample_rate_candidates
 from package.auto_choreographer import AutoChoreographer
 from package.chart import Chart, ChartMove, ScoringWindow, save_chart, load_chart
@@ -72,6 +72,12 @@ def main() -> None:
         {"default_samplerate": 96000}, 44100
     )[:2] == [96000, 44100]
     print("Audio output rates: 44.1/48/96 kHz device adaptation OK")
+
+    regular = regular_beat_times(bpm=120.0, offset_sec=0.25, duration_sec=2.25)
+    assert np.allclose(regular, np.asarray([0.25, 0.75, 1.25, 1.75, 2.25]))
+    shifted_regular = regular_beat_times(bpm=60.0, offset_sec=-0.25, duration_sec=2.0)
+    assert np.allclose(shifted_regular, np.asarray([0.75, 1.75]))
+    print("Regular beat-grid generation: OK")
 
     # ---- 1. Synthesize Audio BeatGrid ----------------------------------
     bpm = 120.0
