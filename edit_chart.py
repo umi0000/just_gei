@@ -8,7 +8,7 @@ Usage
 Keybindings (also shown on screen)
     i=insert  d=delete  m=rename  w/n=widen/narrow  +/-=shift beat
     Left/Right=step  Up/Down=back/forward 1s  Space=play/pause
-    s=save  q=quit
+    Mouse drag top timeline=seek  s=save  q=quit
 """
 
 from __future__ import annotations

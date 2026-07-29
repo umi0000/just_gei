@@ -8,6 +8,7 @@ Given a draft chart produced by :mod:`auto_choreographer`, the user can:
   * Hit ``w`` to widen / ``n`` to narrow the scoring window for the
     selected move.
   * Hit ``+``/``-`` to shift the selected move to the next/previous beat.
+  * Drag the top progress bar to seek like a music player.
   * Hit ``Space`` to play/pause the chart audio at the current cursor.
   * Hit ``s`` to save, ``q``/``Esc`` to quit.
 
@@ -33,6 +34,13 @@ from .chart import Chart, ChartMove, ScoringWindow, load_chart, save_chart
 from .move_tables import MoveLibrary
 
 
+EDITOR_WINDOW = "JustDanceLike - chart editor"
+TIMELINE_H = 132
+TIMELINE_MARGIN_X = 28
+SCRUB_Y = 34
+SCRUB_H = 8
+
+
 def _frame_to_timecode(seconds: float) -> str:
     m = int(seconds // 60)
     s = int(seconds % 60)
@@ -40,51 +48,153 @@ def _frame_to_timecode(seconds: float) -> str:
     return f"{m:02d}:{s:02d}.{cs:02d}"
 
 
+def _timeline_track(canvas_w: int) -> tuple[int, int]:
+    return TIMELINE_MARGIN_X, max(TIMELINE_MARGIN_X + 1, canvas_w - TIMELINE_MARGIN_X)
+
+
+def _time_to_timeline_x(seconds: float, duration_sec: float, canvas_w: int) -> int:
+    x0, x1 = _timeline_track(canvas_w)
+    if duration_sec <= 0.0:
+        return x0
+    ratio = float(np.clip(seconds / duration_sec, 0.0, 1.0))
+    return int(round(x0 + ratio * (x1 - x0)))
+
+
+def _timeline_x_to_time(x: int, duration_sec: float, canvas_w: int) -> float:
+    x0, x1 = _timeline_track(canvas_w)
+    if duration_sec <= 0.0:
+        return 0.0
+    ratio = (float(np.clip(x, x0, x1)) - x0) / max(1, x1 - x0)
+    return float(ratio * duration_sec)
+
+
+def _beat_position_for_time(chart: Chart, seconds: float) -> float:
+    beats = chart.beat_grid_obj()
+    if beats is not None and beats.beat_times_sec.size > 0:
+        beat_times = beats.beat_times_sec
+        interval = 60.0 / max(float(beats.bpm), 1e-6)
+        if seconds <= beat_times[0]:
+            return float((seconds - beat_times[0]) / interval)
+        idx = int(np.searchsorted(beat_times, seconds, side="right") - 1)
+        if idx >= len(beat_times) - 1:
+            return float(idx + (seconds - beat_times[idx]) / interval)
+        span = max(float(beat_times[idx + 1] - beat_times[idx]), 1e-6)
+        return float(idx + (seconds - beat_times[idx]) / span)
+    if chart.bpm > 0:
+        return float(seconds * chart.bpm / 60.0)
+    return 0.0
+
+
+def _beat_ticks(chart: Chart, duration_sec: float) -> tuple[np.ndarray, np.ndarray]:
+    beats = chart.beat_grid_obj()
+    if beats is not None and beats.beat_times_sec.size > 0:
+        indices = np.arange(len(beats.beat_times_sec), dtype=int)
+        return indices, beats.beat_times_sec.astype(np.float64)
+    if chart.bpm <= 0.0 or duration_sec <= 0.0:
+        return np.empty((0,), dtype=int), np.empty((0,), dtype=np.float64)
+    interval = 60.0 / float(chart.bpm)
+    count = int(np.floor(duration_sec / interval)) + 1
+    return np.arange(count, dtype=int), np.arange(count, dtype=np.float64) * interval
+
+
 def _draw_timeline(canvas: np.ndarray, chart: Chart, cursor_sec: float,
-                   selected_idx: int, audio_waveform: Optional[np.ndarray]) -> None:
-    h, w = canvas.shape[:2]
-    # Top bar: timeline.
-    timeline_h = 80
-    cv2.rectangle(canvas, (0, 0), (w, timeline_h), (20, 20, 20), -1)
-    if chart.duration_sec > 0:
-        cur_x = int(cursor_sec / chart.duration_sec * w)
-    else:
-        cur_x = 0
+                   selected_idx: int, audio_waveform: Optional[np.ndarray],
+                   duration_sec: float) -> None:
+    _, w = canvas.shape[:2]
+    x0, x1 = _timeline_track(w)
+    track_w = max(1, x1 - x0)
+    cur_x = _time_to_timeline_x(cursor_sec, duration_sec, w)
+
+    cv2.rectangle(canvas, (0, 0), (w, TIMELINE_H), (20, 20, 20), -1)
+    cv2.putText(
+        canvas,
+        f"{_frame_to_timecode(cursor_sec)}  beat {_beat_position_for_time(chart, cursor_sec):.2f}",
+        (x0, 20),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (235, 235, 235),
+        1,
+        cv2.LINE_AA,
+    )
+
+    # Music-player style scrub bar.
+    cv2.rectangle(canvas, (x0, SCRUB_Y), (x1, SCRUB_Y + SCRUB_H), (75, 75, 75), -1)
+    cv2.rectangle(
+        canvas,
+        (x0, SCRUB_Y),
+        (cur_x, SCRUB_Y + SCRUB_H),
+        (0, 190, 255),
+        -1,
+    )
+    cv2.circle(canvas, (cur_x, SCRUB_Y + SCRUB_H // 2), 8, (245, 245, 245), -1)
+    cv2.circle(canvas, (cur_x, SCRUB_Y + SCRUB_H // 2), 8, (0, 160, 220), 1)
+    if duration_sec > 0.0:
+        cv2.putText(
+            canvas,
+            _frame_to_timecode(duration_sec),
+            (max(x0, x1 - 72), 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (170, 170, 170),
+            1,
+            cv2.LINE_AA,
+        )
+
+    # Beat ruler.
+    beat_indices, beat_times = _beat_ticks(chart, duration_sec)
+    ruler_top = 52
+    ruler_bottom = 82
+    cv2.line(canvas, (x0, ruler_bottom), (x1, ruler_bottom), (90, 90, 90), 1)
+    if beat_times.size > 0 and duration_sec > 0.0:
+        beat_spacing = track_w / max(1, beat_times.size)
+        label_every = 1 if beat_spacing >= 46 else max(4, int(np.ceil(56.0 / max(beat_spacing, 1e-6))))
+        if label_every > 1:
+            label_every = int(np.ceil(label_every / 4.0) * 4)
+        for beat_index, beat_time in zip(beat_indices, beat_times):
+            if beat_time < 0.0 or beat_time > duration_sec:
+                continue
+            x = _time_to_timeline_x(float(beat_time), duration_sec, w)
+            is_downbeat = int(beat_index) % 4 == 0
+            tick_top = ruler_top if is_downbeat else ruler_top + 11
+            color = (155, 155, 155) if is_downbeat else (75, 75, 75)
+            cv2.line(canvas, (x, tick_top), (x, ruler_bottom), color, 1)
+            if int(beat_index) % label_every == 0:
+                cv2.putText(
+                    canvas,
+                    str(int(beat_index)),
+                    (x + 3, ruler_top + 10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.36,
+                    (185, 185, 185),
+                    1,
+                    cv2.LINE_AA,
+                )
+
     # Audio waveform (down-sampled to width of canvas).
     if audio_waveform is not None and audio_waveform.size > 0:
-        peaks = np.interp(np.linspace(0, len(audio_waveform) - 1, w),
+        wave_top = 88
+        wave_mid = 108
+        wave_h = 18
+        peaks = np.interp(np.linspace(0, len(audio_waveform) - 1, track_w),
                           np.arange(len(audio_waveform)), np.abs(audio_waveform))
         norm = peaks / (peaks.max() + 1e-8) if peaks.max() > 0 else peaks
         for x, amp in enumerate(norm):
-            bar_h = int(amp * timeline_h * 0.5)
-            cv2.line(canvas, (x, timeline_h // 2 - bar_h),
-                     (x, timeline_h // 2 + bar_h), (60, 240, 60), 1)
-    # Beat grid marks.
-    beats = chart.beat_grid_obj()
-    if beats is not None and beats.beat_times_sec.size > 0:
-        for t in beats.beat_times_sec:
-            if t > chart.duration_sec:
-                continue
-            x = int(t / chart.duration_sec * w)
-            cv2.line(canvas, (x, 0), (x, timeline_h), (60, 60, 60), 1)
-        for t in beats.beat_times_sec[::4]:
-            if t > chart.duration_sec:
-                continue
-            x = int(t / chart.duration_sec * w)
-            cv2.line(canvas, (x, 0), (x, timeline_h), (120, 120, 120), 1)
+            bar_h = int(amp * wave_h)
+            xx = x0 + x
+            cv2.line(canvas, (xx, wave_mid - bar_h), (xx, wave_mid + bar_h), (60, 240, 60), 1)
+        cv2.line(canvas, (x0, wave_top), (x1, wave_top), (55, 55, 55), 1)
+
     # Cursor line.
-    cv2.line(canvas, (cur_x, 0), (cur_x, timeline_h + 200), (255, 255, 255), 2)
-    cv2.putText(canvas, _frame_to_timecode(cursor_sec), (cur_x + 5, 18),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.line(canvas, (cur_x, 0), (cur_x, TIMELINE_H + 200), (255, 255, 255), 2)
 
     # Move markers.
     for i, m in enumerate(chart.moves):
-        x = int(m.beat_sec / chart.duration_sec * w) if chart.duration_sec > 0 else 0
-        wt = int(m.scoring_window_sec / chart.duration_sec * w / 2) if chart.duration_sec > 0 else 0
+        x = _time_to_timeline_x(m.beat_sec, duration_sec, w)
+        wt = int(m.scoring_window_sec / max(duration_sec, 1e-6) * track_w / 2) if duration_sec > 0 else 0
         color = (255, 0, 255) if i == selected_idx else (0, 200, 255)
-        cv2.rectangle(canvas, (x - wt, timeline_h + 10), (x + wt, timeline_h + 30), color, -1)
-        cv2.circle(canvas, (x, timeline_h + 40), 6, color, -1)
-        cv2.putText(canvas, m.move_name or "?", (x + 5, timeline_h + 50),
+        cv2.rectangle(canvas, (x - wt, TIMELINE_H + 10), (x + wt, TIMELINE_H + 30), color, -1)
+        cv2.circle(canvas, (x, TIMELINE_H + 40), 6, color, -1)
+        cv2.putText(canvas, m.move_name or "?", (x + 5, TIMELINE_H + 50),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, (240, 240, 240), 1, cv2.LINE_AA)
 
 
@@ -167,11 +277,24 @@ def edit_chart(
         "mode": "navigate", "action_input": "",
         "selected": -1, "n_moves": len(chart.moves),
         "bpm": chart.bpm, "audio_status": "off",
+        "scrubbing": False,
     }
+
+    def _timeline_duration() -> float:
+        candidates = [float(chart.duration_sec or 0.0)]
+        if audio_player is not None:
+            candidates.append(float(audio_player.duration_sec))
+        if chart.moves:
+            latest_move = max(
+                m.beat_sec + max(0.0, m.scoring_window_sec)
+                for m in chart.moves
+            )
+            candidates.append(float(latest_move))
+        return max(candidates + [0.0])
 
     def _set_cursor(seconds: float, sync_audio: bool = True) -> None:
         nonlocal cursor_sec
-        upper = chart.duration_sec or (audio_player.duration_sec if audio_player else 0.0)
+        upper = _timeline_duration()
         if upper > 0:
             cursor_sec = float(np.clip(seconds, 0.0, upper))
         else:
@@ -188,17 +311,50 @@ def edit_chart(
         sel = chart.moves[idx]
         state["selected_summary"] = (
             f"#{idx} '{sel.move_name}' @ {_frame_to_timecode(sel.beat_sec)} "
-            f"win={sel.scoring_window_sec:.2f}s int={sel.intensity:.2f}"
+            f"beat={sel.beat_index} win={sel.scoring_window_sec:.2f}s "
+            f"int={sel.intensity:.2f}"
         )
         return sel
 
+    def _scrub_to_x(x: int) -> None:
+        _set_cursor(_timeline_x_to_time(x, _timeline_duration(), canvas_w))
+
+    def _on_mouse(event: int, x: int, y: int, flags: int, userdata) -> None:
+        del flags, userdata
+        if state.get("mode") == "input":
+            return
+        if event == cv2.EVENT_LBUTTONDOWN and 0 <= y <= TIMELINE_H:
+            state["scrubbing"] = True
+            _scrub_to_x(x)
+        elif event == cv2.EVENT_MOUSEMOVE and state.get("scrubbing"):
+            _scrub_to_x(x)
+        elif event == cv2.EVENT_LBUTTONUP:
+            if state.get("scrubbing"):
+                _scrub_to_x(x)
+            state["scrubbing"] = False
+
+    cv2.namedWindow(EDITOR_WINDOW, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(EDITOR_WINDOW, canvas_w, canvas_h)
+    cv2.setMouseCallback(EDITOR_WINDOW, _on_mouse)
+
     try:
         while True:
-            if audio_player is not None and audio_player.is_playing:
+            if (
+                audio_player is not None
+                and audio_player.is_playing
+                and not state.get("scrubbing")
+            ):
                 _set_cursor(audio_player.current_time_sec, sync_audio=False)
 
             canvas[:] = 0
-            _draw_timeline(canvas, chart, cursor_sec, state.get("selected", -1), audio_waveform)
+            _draw_timeline(
+                canvas,
+                chart,
+                cursor_sec,
+                state.get("selected", -1),
+                audio_waveform,
+                _timeline_duration(),
+            )
             # Re-validate selected.
             sel = _select_nearest()
             state["n_moves"] = len(chart.moves)
@@ -210,8 +366,8 @@ def edit_chart(
                     status += f" underflow={audio_player.underflow_count}"
                 state["audio_status"] = f"{status} {_frame_to_timecode(cursor_sec)}"
             _draw_hud(canvas, state, ml)
-            cv2.imshow("JustDanceLike - chart editor", canvas)
-            wait_ms = 30 if audio_player is not None and audio_player.is_playing else 0
+            cv2.imshow(EDITOR_WINDOW, canvas)
+            wait_ms = 30
             raw_key = cv2.waitKeyEx(wait_ms)
             if raw_key < 0:
                 continue
