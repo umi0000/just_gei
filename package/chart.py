@@ -37,6 +37,9 @@ class ChartMove:
     scoring_window_sec : float
         Half-width of the tolerance window (e.g., 0.5s default). The scoring
         window is ``[beat_sec - scoring_window_sec, beat_sec + scoring_window_sec]``.
+    duration_beats : float
+        Length of the action phrase in beats. When present, runtime uses the
+        current chart BPM/beat grid to derive the action window duration.
     intensity : float
         Rough amplitude / scale of the move in [0,1]. Higher = more energetic.
     label : str
@@ -47,6 +50,7 @@ class ChartMove:
     beat_sec: float
     beat_index: int
     scoring_window_sec: float = 0.5
+    duration_beats: float = 0.0
     intensity: float = 0.6
     label: str = ""
 
@@ -60,6 +64,7 @@ class ChartMove:
             beat_sec=float(d["beat_sec"]),
             beat_index=int(d["beat_index"]),
             scoring_window_sec=float(d.get("scoring_window_sec", 0.5)),
+            duration_beats=float(d.get("duration_beats", 0.0)),
             intensity=float(d.get("intensity", 0.6)),
             label=str(d.get("label", "")),
         )

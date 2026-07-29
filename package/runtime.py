@@ -79,6 +79,10 @@ class GameRuntime:
         audio_enabled: bool = True,
         audio_volume: float = 1.0,
         audio_device: Optional[str] = None,
+        debug_hud: bool = False,
+        debug_terminal: bool = False,
+        input_latency_sec: float = 0.0,
+        mirror_enabled: bool = True,
     ) -> None:
         self.chart = chart
         self.move_library = move_library
@@ -87,6 +91,7 @@ class GameRuntime:
         self.cam_index = cam_index
         self.window_frames = window_frames
         self.pass_threshold = pass_threshold
+        self.mirror_enabled = bool(mirror_enabled)
         self.extractor_owned = extractor is None
         self.extractor = extractor or SkeletonExtractor()
         self.score_engine = ScoreEngine(
@@ -94,6 +99,7 @@ class GameRuntime:
             weights=weights, pass_threshold=pass_threshold,
             target_len=move_library.target_len,
             in_channels=move_library.in_channels,
+            mirror_enabled=self.mirror_enabled,
         )
         self.stats = GameStats()
         self.stats.reset(len(chart.moves))
@@ -101,6 +107,9 @@ class GameRuntime:
         self.audio_enabled = audio_enabled
         self.audio_volume = audio_volume
         self.audio_device = audio_device
+        self.debug_hud = bool(debug_hud)
+        self.debug_terminal = bool(debug_terminal)
+        self.input_latency_sec = float(input_latency_sec)
         self._audio_player: Optional[AudioPlayer] = None
         self._audio_status = "off"
         self._roll: List[Tuple[float, np.ndarray]] = []
@@ -109,16 +118,33 @@ class GameRuntime:
         self._pose_count = 0
         self._last_skeleton: Optional[np.ndarray] = None
         self._last_frame_score: Optional[FrameScore] = None
+        self._debug_lines: List[str] = []
+        self._last_window_info: dict[int, dict] = {}
+        self._last_judgement_info: dict = {}
         # Pending moves: index of each ChartMove not yet scored.
         self._pending = list(range(len(chart.moves)))
         # Per-move last evaluated time (to debounce).
         self._last_evaluated: dict = {}
         self._best_scores: dict[int, FrameScore] = {}
-        longest_move = max(
-            (move.duration_sec for move in move_library.moves.values()),
+        self._max_scoring_window_sec = max(
+            (move.scoring_window_sec for move in chart.moves),
+            default=0.0,
+        )
+        longest_chart_move = max(
+            (self._duration_for_move(move) for move in chart.moves),
+            default=0.0,
+        )
+        longest_library_move = max(
+            (self._duration_for_table(move) for move in move_library.moves.values()),
             default=move_library.target_len / 30.0,
         )
+        longest_move = max(longest_chart_move, longest_library_move)
         self._buffer_duration_sec = max(1.0, longest_move + 0.5)
+        self._buffer_pose_cap = max(
+            self.window_frames * 3,
+            self.move_library.target_len * 2,
+            int(np.ceil(self._buffer_duration_sec * 90.0)),
+        )
 
     def close(self) -> None:
         if self._audio_player is not None:
@@ -158,12 +184,14 @@ class GameRuntime:
                 self._frame_count += 1
                 self._last_skeleton = skeleton
 
+                score_now = self._scoring_time(now)
+
                 # Add to rolling buffer (only frames with valid poses).
                 if skeleton is not None:
                     self._pose_count += 1
-                    self._append_pose(now, skeleton)
+                    self._append_pose(score_now, skeleton)
 
-                self._update_scoring(now)
+                self._update_scoring(score_now)
 
                 if self.visualize:
                     self._draw(frame, now)
@@ -195,51 +223,137 @@ class GameRuntime:
         self._roll.append((float(now), skeleton))
         cutoff = now - self._buffer_duration_sec
         self._roll = [(timestamp, pose) for timestamp, pose in self._roll if timestamp >= cutoff]
-        max_frames = max(self.window_frames * 3, self.move_library.target_len * 2)
-        if len(self._roll) > max_frames:
-            self._roll = self._roll[-max_frames:]
+        if len(self._roll) > self._buffer_pose_cap:
+            self._roll = self._roll[-self._buffer_pose_cap:]
 
     def _window_for_move(self, now: float, move: ChartMove) -> Optional[np.ndarray]:
-        table = self.move_library.moves.get(move.move_name)
-        duration = (
-            table.duration_sec
-            if table is not None
-            else self.move_library.target_len / 30.0
+        window, _ = self._window_for_move_with_info(now, move)
+        return window
+
+    def _window_for_move_with_info(
+        self,
+        now: float,
+        move: ChartMove,
+    ) -> tuple[Optional[np.ndarray], dict]:
+        duration = self._duration_for_move(move)
+        duration_beats = self._duration_beats_for_move(move)
+        start_time = now - duration
+        entries = [
+            (timestamp, pose)
+            for timestamp, pose in self._roll
+            if start_time <= timestamp <= now
+        ]
+        roll_span = (
+            max(0.0, self._roll[-1][0] - self._roll[0][0])
+            if len(self._roll) >= 2
+            else 0.0
         )
-        poses = [pose for timestamp, pose in self._roll if now - duration <= timestamp <= now]
-        if len(poses) < 5:
-            return None
-        return np.stack(poses, axis=0)
+        window_span = (
+            max(0.0, entries[-1][0] - entries[0][0])
+            if len(entries) >= 2
+            else 0.0
+        )
+        info = {
+            "duration_sec": float(duration),
+            "duration_beats": float(duration_beats),
+            "window_start_sec": float(start_time),
+            "window_end_sec": float(now),
+            "window_pose_count": len(entries),
+            "window_span_sec": float(window_span),
+            "roll_pose_count": len(self._roll),
+            "roll_span_sec": float(roll_span),
+            "buffer_pose_cap": int(self._buffer_pose_cap),
+            "min_pose_count": 5,
+        }
+        if len(entries) < info["min_pose_count"]:
+            info["reason"] = (
+                f"no_window: poses {len(entries)} < {info['min_pose_count']} "
+                f"in last {duration:.2f}s"
+            )
+            return None, info
+        return np.stack([pose for _, pose in entries], axis=0), info
+
+    def _duration_for_move(self, move: ChartMove) -> float:
+        table = self.move_library.moves.get(move.move_name)
+        duration_beats = self._duration_beats_for_move(move)
+        if duration_beats > 0.0 and self.chart.bpm > 0.0:
+            return max(5.0 / 30.0, duration_beats * 60.0 / float(self.chart.bpm))
+        if table is not None:
+            return self._duration_for_table(table)
+        return self.move_library.target_len / 30.0
+
+    def _duration_beats_for_move(self, move: ChartMove) -> float:
+        table = self.move_library.moves.get(move.move_name)
+        duration_beats = float(move.duration_beats or 0.0)
+        if duration_beats <= 0.0 and table is not None:
+            duration_beats = float(table.duration_beats)
+        return max(0.0, duration_beats)
+
+    def _duration_for_table(self, table) -> float:
+        if table.duration_beats > 0.0 and self.chart.bpm > 0.0:
+            return max(5.0 / 30.0, table.duration_beats * 60.0 / float(self.chart.bpm))
+        return float(table.duration_sec)
+
+    def _scoring_time(self, play_time_sec: float) -> float:
+        return float(play_time_sec) - self.input_latency_sec
 
     def _update_scoring(self, now: float) -> None:
         """Evaluate throughout each hit window and register its best score once."""
         next_pending = []
+        focus_debug = None
+        terminal_snapshots = []
         for idx in self._pending:
             move = self.chart.moves[idx]
             window_start = move.beat_sec - move.scoring_window_sec
             window_end = move.beat_sec + move.scoring_window_sec
             if now < window_start:
                 next_pending.append(idx)
+                if focus_debug is None:
+                    focus_debug = self._debug_snapshot(
+                        now, idx, move, phase="waiting"
+                    )
                 continue
 
             if now <= window_end:
                 next_pending.append(idx)
+                window, window_info = self._window_for_move_with_info(now, move)
+                self._last_window_info[idx] = window_info
+                focus_debug = self._debug_snapshot(
+                    now,
+                    idx,
+                    move,
+                    phase="active",
+                    window_info=window_info,
+                    score=self._best_scores.get(idx),
+                    reason=window_info.get("reason", ""),
+                )
                 last_evaluated = self._last_evaluated.get(idx)
                 if last_evaluated is not None and now - last_evaluated < 0.1:
                     continue
-                window = self._window_for_move(now, move)
                 if window is None:
                     continue
                 score = self.score_engine.score_move(window, now, move)
+                score.debug_reason = self._miss_reason(score)
                 self._last_evaluated[idx] = now
                 self._last_frame_score = score
                 previous = self._best_scores.get(idx)
                 if previous is None or score.total > previous.total:
                     self._best_scores[idx] = score
+                focus_debug = self._debug_snapshot(
+                    now,
+                    idx,
+                    move,
+                    phase="active",
+                    window_info=window_info,
+                    score=self._best_scores.get(idx),
+                    reason=score.debug_reason,
+                )
                 continue
 
             best = self._best_scores.pop(idx, None)
             if best is None:
+                window_info = self._last_window_info.get(idx, {})
+                reason = window_info.get("reason", "no_eval: scoring window passed without a valid pose window")
                 best = FrameScore(
                     similarity=0.0,
                     beat_error_sec=move.scoring_window_sec,
@@ -247,11 +361,136 @@ class GameRuntime:
                     trajectory_score=0.0,
                     total=0.0,
                     action=move.move_name,
+                    played_time_sec=now,
+                    debug_reason=reason,
                 )
+            else:
+                best.debug_reason = self._miss_reason(best)
             self._last_frame_score = best
             self.stats.register(best, threshold=self.pass_threshold)
+            self._last_judgement_info = self._debug_snapshot(
+                now,
+                idx,
+                move,
+                phase="judged",
+                window_info=self._last_window_info.get(idx, {}),
+                score=best,
+                reason=best.debug_reason,
+            )
+            focus_debug = self._last_judgement_info
+            terminal_snapshots.append(self._last_judgement_info)
             self._last_evaluated.pop(idx, None)
+            self._last_window_info.pop(idx, None)
         self._pending = next_pending
+        if focus_debug is None and self._last_judgement_info:
+            focus_debug = self._last_judgement_info
+        self._debug_lines = self._format_debug_lines(now, focus_debug)
+        if self.debug_terminal:
+            for snapshot in terminal_snapshots:
+                self._print_debug_snapshot(now, snapshot)
+
+    def _debug_snapshot(
+        self,
+        now: float,
+        idx: int,
+        move: ChartMove,
+        phase: str,
+        window_info: Optional[dict] = None,
+        score: Optional[FrameScore] = None,
+        reason: str = "",
+    ) -> dict:
+        duration = self._duration_for_move(move)
+        duration_beats = self._duration_beats_for_move(move)
+        info = dict(window_info or {})
+        return {
+            "idx": idx,
+            "total": len(self.chart.moves),
+            "phase": phase,
+            "move": move,
+            "dt_sec": float(now - move.beat_sec),
+            "window_start": float(move.beat_sec - move.scoring_window_sec),
+            "window_end": float(move.beat_sec + move.scoring_window_sec),
+            "duration_sec": float(info.get("duration_sec", duration)),
+            "duration_beats": float(info.get("duration_beats", duration_beats)),
+            "window_info": info,
+            "score": score,
+            "reason": reason,
+        }
+
+    def _miss_reason(self, score: FrameScore) -> str:
+        if score.total >= self.pass_threshold:
+            return "hit"
+        if not score.detected_action and score.similarity <= 0.0:
+            return "no_score: expected move missing or no embedding"
+        if score.beat_score < 0.35:
+            return "timing_low: camera/audio/action timing is off"
+        if score.similarity < 0.45:
+            return "similarity_low: pose window does not match expected action"
+        if (
+            score.detected_action
+            and score.detected_action != score.action
+            and score.detected_similarity > score.similarity
+        ):
+            return f"action_confused: detected {score.detected_action}"
+        if score.trajectory_available and score.trajectory_score < 0.35:
+            return "trajectory_low: motion direction differs"
+        return "total_low: combined score below pass threshold"
+
+    def _format_debug_lines(self, now: float, snapshot: Optional[dict]) -> List[str]:
+        lines = [
+            f"score_t={now:6.2f}s pass={self.pass_threshold:.2f} "
+            f"input_latency={self.input_latency_sec:+.2f}s"
+        ]
+        if snapshot is None:
+            lines.append("debug: no pending move")
+            return lines
+
+        move: ChartMove = snapshot["move"]
+        score: Optional[FrameScore] = snapshot.get("score")
+        info = snapshot.get("window_info") or {}
+        phase = snapshot["phase"]
+        lines.append(
+            f"{phase} #{snapshot['idx'] + 1}/{snapshot['total']} {move.move_name} "
+            f"beat={move.beat_index} @{move.beat_sec:.2f}s dt={snapshot['dt_sec']:+.2f}s "
+            f"hitwin=[{snapshot['window_start']:.2f},{snapshot['window_end']:.2f}]"
+        )
+        lines.append(
+            f"action_win={snapshot['duration_sec']:.2f}s/{snapshot['duration_beats']:.2f}b "
+            f"poses={info.get('window_pose_count', 0)}/{info.get('min_pose_count', 5)} "
+            f"span={info.get('window_span_sec', 0.0):.2f}s "
+            f"roll={info.get('roll_pose_count', len(self._roll))}/{self._buffer_pose_cap} "
+            f"rollspan={info.get('roll_span_sec', 0.0):.2f}s"
+        )
+        if score is not None:
+            detected = score.detected_action or "unknown"
+            best_dt = score.played_time_sec - move.beat_sec
+            mirror_state = "off"
+            if score.mirror_enabled:
+                mirror_state = "yes" if score.matched_mirror else "no"
+            lines.append(
+                f"best total={score.total:.3f} sim={score.similarity:.3f} "
+                f"traj={score.trajectory_score:.3f} poseQ={score.pose_quality:.3f} "
+                f"gate={score.timing_gate:.3f} beat={score.beat_score:.3f} "
+                f"err={score.beat_error_sec:.3f}s best_dt={best_dt:+.3f}s "
+                f"mirror={mirror_state}"
+            )
+            lines.append(
+                f"detected={detected} detSim={score.detected_similarity:.3f} "
+                f"reason={snapshot.get('reason') or score.debug_reason or 'ok'}"
+            )
+        else:
+            lines.append(f"reason={snapshot.get('reason') or 'waiting for scoring window'}")
+        return lines[:5]
+
+    def _print_debug_snapshot(self, now: float, snapshot: Optional[dict]) -> None:
+        if snapshot is None:
+            return
+        lines = self._format_debug_lines(now, snapshot)
+        if not lines:
+            return
+        print("[debug] " + lines[0], flush=True)
+        for line in lines[1:]:
+            print("        " + line, flush=True)
 
     def _start_audio(self) -> None:
         self._audio_status = "off"
@@ -289,7 +528,8 @@ class GameRuntime:
         if self._audio_player.is_playing:
             return False
         duration = self.chart.duration_sec or self._audio_player.duration_sec
-        return now >= max(0.0, duration - 0.02)
+        tail_sec = max(0.0, self.input_latency_sec) + self._max_scoring_window_sec
+        return now >= max(0.0, duration + tail_sec - 0.02)
 
     def _toggle_audio(self, now: float) -> None:
         if self._audio_player is None:
@@ -313,7 +553,8 @@ class GameRuntime:
             frame[:] = self.extractor._draw_skeleton(frame, self._last_skeleton)
 
         # HUD background.
-        cv2.rectangle(frame, (0, 0), (w, 105), (0, 0, 0), -1)
+        hud_height = 105 + (18 * len(self._debug_lines) if self.debug_hud else 0)
+        cv2.rectangle(frame, (0, 0), (w, min(h, hud_height)), (0, 0, 0), -1)
         cv2.putText(frame, f"Score: {int(self.stats.score):>6}  Combo: {self.stats.combo:>3}",
                      (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
         if self._audio_player is not None:
@@ -335,8 +576,21 @@ class GameRuntime:
             verdict = "HIT" if fs.total >= self.pass_threshold else "MISS"
             detected = fs.detected_action or "unknown"
             cv2.putText(frame, f"last {verdict}: expected={fs.action} detected={detected}  "
-                             f"total={fs.total:.2f} sim={fs.similarity:.2f} beat={fs.beat_score:.2f}",
+                             f"total={fs.total:.2f} sim={fs.similarity:.2f} "
+                             f"traj={fs.trajectory_score:.2f} beat={fs.beat_score:.2f}",
                         (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
+        if self.debug_hud:
+            for i, line in enumerate(self._debug_lines):
+                cv2.putText(
+                    frame,
+                    line[:150],
+                    (10, 125 + 18 * i),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.42,
+                    (210, 210, 210),
+                    1,
+                    cv2.LINE_AA,
+                )
 
         # Upcoming move preview.
         next_moves = [
@@ -344,10 +598,11 @@ class GameRuntime:
             if mv.beat_sec >= now and mv.move_name in self.move_library.moves
         ][:3]
         if next_moves:
+            preview_y = 130 + (18 * len(self._debug_lines) if self.debug_hud else 0)
             for k, (i, mv) in enumerate(next_moves):
                 color = (0, 200, 255) if k == 0 else (120, 120, 120)
                 cv2.putText(frame, f"{mv.move_name} @ {_frame_to_timecode(mv.beat_sec)}",
-                            (10, 130 + 25 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                            (10, preview_y + 25 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                             color, 1, cv2.LINE_AA)
 
 

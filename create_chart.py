@@ -43,7 +43,14 @@ def main() -> None:
         type=float,
         default=None,
         help="First beat offset in seconds. When provided, beat times are "
-             "generated as offset + n * 60 / bpm using the estimated BPM.",
+             "generated as offset + n * 60 / bpm using the effective BPM.",
+    )
+    parser.add_argument(
+        "--bpm-multiplier",
+        type=float,
+        default=1.0,
+        help="Multiply the detected song BPM before charting/playing. Use 2.0 "
+             "for double-time charts or 0.5 for half-time charts.",
     )
     parser.add_argument("--downbeats-only", action="store_true", default=True,
                         help="Only place moves on downbeats (default true).")
@@ -63,6 +70,8 @@ def main() -> None:
     parser.add_argument("--exclude-intro-sec", type=float, default=4.0)
     parser.add_argument("--exclude-outro-sec", type=float, default=4.0)
     args = parser.parse_args()
+    if args.bpm_multiplier <= 0:
+        parser.error("--bpm-multiplier must be greater than 0")
 
     move_library = None
     model = None
@@ -83,15 +92,24 @@ def main() -> None:
         )
 
     print("Analyzing song:", args.song)
-    beat_grid, onsets = analyze_song(args.song, beat_offset_sec=args.beat_offset_sec)
-    print(f"  bpm={beat_grid.bpm:.1f}  beats={beat_grid.beat_times_sec.shape[0]}  "
-          f"duration={beat_grid.duration_sec:.2f}s")
+    beat_grid, onsets = analyze_song(
+        args.song,
+        beat_offset_sec=args.beat_offset_sec,
+        bpm_multiplier=args.bpm_multiplier,
+    )
+    raw_bpm = beat_grid.bpm / args.bpm_multiplier
+    print(f"  bpm={beat_grid.bpm:.1f}  raw_bpm={raw_bpm:.1f}  "
+          f"multiplier={args.bpm_multiplier:g}  "
+          f"beats={beat_grid.beat_times_sec.shape[0]}  duration={beat_grid.duration_sec:.2f}s")
     if args.beat_offset_sec is not None:
         print(f"  beat_offset={args.beat_offset_sec:.3f}s  regular_grid=on")
 
     print("Extracting skeleton from dance video:", args.dance)
     with SkeletonExtractor() as ex:
-        skel, fps = ex.extract_from_video(args.dance)
+        skel, fps, frame_indices = ex.extract_from_video(
+            args.dance,
+            return_frame_indices=True,
+        )
     print(f"  got skeleton of shape={skel.shape}  fps={fps:.2f}")
 
     print("Running auto-choreographer ...")
@@ -99,7 +117,7 @@ def main() -> None:
                                         song_title=args.title or os.path.basename(args.song),
                                         song_artist=args.artist)
     chart = choreographer.choreograph_from_reference(
-        precomputed_skeleton=(skel, fps),
+        precomputed_skeleton=(skel, fps, frame_indices),
         min_energy_quantile=args.min_quantile,
         scoring_window_sec=args.scoring_window_sec,
         exclude_intro_sec=args.exclude_intro_sec,

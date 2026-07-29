@@ -117,7 +117,8 @@ class SkeletonExtractor:
         downsample: int = 1,
         show_progress: bool = False,
         visualize_to: Optional[str] = None,
-    ) -> Tuple[np.ndarray, float]:
+        return_frame_indices: bool = False,
+    ) -> tuple:
         """Extract skeleton sequence from a video file.
 
         Parameters
@@ -133,6 +134,9 @@ class SkeletonExtractor:
         visualize_to : str, optional
             If given, path to write an annotated video showing landmarks.
             Returns nothing related values change.
+        return_frame_indices : bool
+            If True, also return a 1D array mapping each saved skeleton row to
+            its frame index on the returned-fps timeline.
 
         Returns
         -------
@@ -141,6 +145,9 @@ class SkeletonExtractor:
             Frames without a detected pose are skipped.
         fps : float
             Effective frames per second after downsampling.
+        frame_indices : np.ndarray, optional
+            Frame index on the returned-fps timeline for each returned skeleton
+            row. Returned only when ``return_frame_indices`` is True.
         """
         if not os.path.exists(video_path):
             raise FileNotFoundError(f"Video not found: {video_path}")
@@ -158,6 +165,7 @@ class SkeletonExtractor:
             out_writer = cv2.VideoWriter(visualize_to, fourcc, orig_fps, (frame_w, frame_h))
 
         sequence: List[np.ndarray] = []
+        frame_indices: List[int] = []
         frame_index = 0
         saved_index = 0
         try:
@@ -172,6 +180,7 @@ class SkeletonExtractor:
                     skeleton = self._extract_frame(frame, orig_fps, frame_index)
                     if skeleton is not None:
                         sequence.append(skeleton)
+                        frame_indices.append(frame_index // max(1, downsample))
                         saved_index += 1
 
                     if out_writer is not None:
@@ -187,10 +196,17 @@ class SkeletonExtractor:
                 out_writer.release()
 
         if not sequence:
-            return np.empty((0, NUM_LANDMARKS, COORD_DIM), dtype=np.float32), orig_fps / max(1, downsample)
+            empty = np.empty((0, NUM_LANDMARKS, COORD_DIM), dtype=np.float32)
+            fps = orig_fps / max(1, downsample)
+            if return_frame_indices:
+                return empty, fps, np.empty((0,), dtype=np.int64)
+            return empty, fps
 
         result = np.stack(sequence, axis=0).astype(np.float32)
-        return result, orig_fps / max(1, downsample)
+        fps = orig_fps / max(1, downsample)
+        if return_frame_indices:
+            return result, fps, np.asarray(frame_indices, dtype=np.int64)
+        return result, fps
 
     def _extract_frame(self, frame: np.ndarray, fps: float, frame_idx: int) -> Optional[np.ndarray]:
         """Extract 33-landmark skeleton from a single BGR frame.

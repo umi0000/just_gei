@@ -249,9 +249,14 @@ def edit_chart(
                 print(f"Saved chart -> {out_path}")
             elif key == ord("i"):
                 # Insert a new move at the current cursor.
+                if chart.beat_grid is not None and chart.beat_grid_obj().beat_times_sec.size:
+                    beats = chart.beat_grid_obj().beat_times_sec
+                    beat_index = int(np.argmin(np.abs(beats - cursor_sec)))
+                else:
+                    beat_index = int(round(cursor_sec * chart.bpm / 60.0))
                 new_move = ChartMove(
                     move_name="reference", beat_sec=cursor_sec,
-                    beat_index=int(round(cursor_sec * chart.bpm / 60.0)),
+                    beat_index=beat_index,
                     scoring_window_sec=0.5, intensity=0.6, label="",
                 )
                 chart.moves.append(new_move)

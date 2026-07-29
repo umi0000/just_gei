@@ -43,7 +43,7 @@ class AutoChoreographer:
     def choreograph_from_reference(
         self,
         reference_video_path: Optional[str] = None,
-        precomputed_skeleton: Optional[Tuple[np.ndarray, float]] = None,
+        precomputed_skeleton: Optional[tuple] = None,
         move_pairs: Optional[List[Tuple[float, str]]] = None,  # (beat_sec, move_name) overrides
         min_energy_quantile: float = 0.55,
         scoring_window_sec: float = 0.5,
@@ -63,8 +63,11 @@ class AutoChoreographer:
         ----------
         reference_video_path : str
             Path to a demo dance video. Required if ``precomputed_skeleton`` is None.
-        precomputed_skeleton : optional tuple (skeleton, fps)
-            Pre-extracted (T, V, C) skeleton sequence + fps.
+        precomputed_skeleton : optional tuple
+            Pre-extracted skeleton data. Accepts ``(skeleton, fps)`` or
+            ``(skeleton, fps, frame_indices)``. ``frame_indices`` maps each
+            skeleton row to the returned-fps video timeline and keeps windows
+            correct when pose extraction skipped frames.
         move_pairs : optional list of (beat_sec, move_name)
             If provided, manually anchor specific beats to move names.
         min_energy_quantile : float
@@ -83,15 +86,26 @@ class AutoChoreographer:
             if reference_video_path is None:
                 raise ValueError("Either reference_video_path or precomputed_skeleton must be given.")
             with SkeletonExtractor() as extractor:
-                skeleton, fps = extractor.extract_from_video(reference_video_path)
+                skeleton, fps, frame_indices = extractor.extract_from_video(
+                    reference_video_path,
+                    return_frame_indices=True,
+                )
         else:
-            skeleton, fps = precomputed_skeleton
+            if len(precomputed_skeleton) == 2:
+                skeleton, fps = precomputed_skeleton
+                frame_indices = None
+            elif len(precomputed_skeleton) == 3:
+                skeleton, fps, frame_indices = precomputed_skeleton
+            else:
+                raise ValueError("precomputed_skeleton must be (skeleton, fps) or (skeleton, fps, frame_indices)")
+        frame_indices = self._normalize_frame_indices(frame_indices, len(skeleton))
 
         if move_library is not None and move_library.moves:
             model = model or move_library.create_model()
             moves = self._detect_trained_moves(
                 skeleton=skeleton,
                 fps=fps,
+                frame_indices=frame_indices,
                 move_library=move_library,
                 model=model,
                 scoring_window_sec=scoring_window_sec,
@@ -147,11 +161,16 @@ class AutoChoreographer:
         for i, bt in enumerate(beat_times):
             t_start = max(0.0, bt - slide_window_sec / 2)
             t_end = bt + slide_window_sec / 2
-            i0 = int(t_start * fps)
-            i1 = int(t_end * fps)
-            if i1 - i0 < 2:
+            window = self._slice_skeleton_by_time(
+                skeleton,
+                fps,
+                t_start,
+                t_end,
+                frame_indices=frame_indices,
+            )
+            if len(window) < 2:
                 continue
-            window = skeleton[i0:i1, :, :2].astype(np.float32)
+            window = window[:, :, :2].astype(np.float32)
             # displacement energy = mean(|Δ|)
             energy = np.mean(np.abs(np.diff(window, axis=0))) if window.shape[0] >= 2 else 0.0
             energies[i] = float(energy)
@@ -174,7 +193,11 @@ class AutoChoreographer:
         override = {t: name for (t, name) in (move_pairs or [])}
         for bt, idx in candidates:
             move_name = override.get(round(bt, 3), move_name_default)
-            beat_index = int(round(bt * self.beat_grid.bpm / 60.0))
+            beat_index = (
+                int(np.argmin(np.abs(self.beat_grid.beat_times_sec - bt)))
+                if self.beat_grid.beat_times_sec.size
+                else int(round(bt * self.beat_grid.bpm / 60.0))
+            )
             scoring_window = ScoringWindow(start_sec=bt - scoring_window_sec,
                                              end_sec=bt + scoring_window_sec,
                                              label="move")
@@ -208,10 +231,81 @@ class AutoChoreographer:
             beat_grid=self.beat_grid.to_dict(),
         )
 
+    @staticmethod
+    def _normalize_frame_indices(
+        frame_indices: Optional[np.ndarray],
+        skeleton_length: int,
+    ) -> Optional[np.ndarray]:
+        if frame_indices is None:
+            return None
+        indices = np.asarray(frame_indices, dtype=np.int64)
+        if indices.ndim != 1 or len(indices) != int(skeleton_length):
+            return None
+        return indices
+
+    @staticmethod
+    def _slice_skeleton_by_time(
+        skeleton: np.ndarray,
+        fps: float,
+        start_sec: float,
+        end_sec: float,
+        frame_indices: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        if len(skeleton) == 0:
+            return skeleton[:0]
+        start_sec = max(0.0, float(start_sec))
+        end_sec = max(start_sec, float(end_sec))
+        if end_sec <= start_sec:
+            return skeleton[:0]
+
+        frame_start = int(np.floor(start_sec * max(float(fps), 1e-6)))
+        frame_end = int(np.ceil(end_sec * max(float(fps), 1e-6)))
+        if frame_end <= frame_start:
+            return skeleton[:0]
+
+        if frame_indices is not None:
+            selected = (frame_indices >= frame_start) & (frame_indices < frame_end)
+            return skeleton[selected]
+
+        start = max(0, frame_start)
+        end = min(len(skeleton), frame_end)
+        return skeleton[start:end]
+
+    @staticmethod
+    def _skeleton_duration_sec(
+        skeleton: np.ndarray,
+        fps: float,
+        frame_indices: Optional[np.ndarray],
+    ) -> float:
+        if frame_indices is not None and frame_indices.size:
+            return float(frame_indices[-1] + 1) / max(float(fps), 1e-6)
+        return len(skeleton) / max(float(fps), 1e-6)
+
+    def _beat_time_at_position(self, beat_position: float) -> float:
+        """Return time for an integer or fractional beat-grid position."""
+        beats = self.beat_grid.beat_times_sec
+        interval = 60.0 / max(float(self.beat_grid.bpm), 1e-6)
+        if beats.size == 0:
+            return float(beat_position) * interval
+
+        position = float(beat_position)
+        if position <= 0.0:
+            return float(beats[0] + position * interval)
+
+        last_index = len(beats) - 1
+        if position >= last_index:
+            return float(beats[last_index] + (position - last_index) * interval)
+
+        lower = int(np.floor(position))
+        upper = lower + 1
+        frac = position - lower
+        return float(beats[lower] * (1.0 - frac) + beats[upper] * frac)
+
     def _detect_trained_moves(
         self,
         skeleton: np.ndarray,
         fps: float,
+        frame_indices: Optional[np.ndarray],
         move_library: MoveLibrary,
         model: ProtoGCN,
         scoring_window_sec: float,
@@ -224,44 +318,117 @@ class AutoChoreographer:
     ) -> List[ChartMove]:
         """Find trained action occurrences, suppress duplicates, then snap to beats."""
         move_library.validate_model(model)
+        if len(skeleton) == 0:
+            return []
+
         candidates = []
-        video_duration = len(skeleton) / max(float(fps), 1e-6)
-        hop_frames = max(1, int(round(max(detection_hop_sec, 0.01) * fps)))
+        video_duration = self._skeleton_duration_sec(skeleton, fps, frame_indices)
+        chart_duration = self.beat_grid.duration_sec or video_duration
+        scan_duration = min(video_duration, chart_duration)
+        hop_sec = max(float(detection_hop_sec), 0.01)
+
+        all_beats = self.beat_grid.beat_times_sec
+        allowed_indices = np.arange(len(all_beats), dtype=int)
+        if use_downbeats_only and len(allowed_indices) > 4:
+            allowed_indices = allowed_indices[::4]
+        allowed_beats = all_beats[allowed_indices] if all_beats.size else np.empty((0,), dtype=np.float64)
 
         for name, move in move_library.moves.items():
-            window_frames = max(5, int(round(move.duration_sec * fps)))
-            samples = []
-            end_times = []
-            for end_frame in range(window_frames, len(skeleton) + 1, hop_frames):
-                end_time = end_frame / max(float(fps), 1e-6)
-                if end_time < exclude_intro_sec:
-                    continue
-                if end_time > video_duration - exclude_outro_sec:
-                    continue
-                sample = preprocess_for_model(
-                    skeleton[end_frame - window_frames:end_frame],
-                    target_len=move_library.target_len,
-                    in_channels=move_library.in_channels,
-                )
-                samples.extend([sample, mirror_preprocessed_sequence(sample)])
-                end_times.append(end_time)
-            if not samples:
-                continue
-            embeddings = model.embed(np.stack(samples, axis=0))
             threshold = (
                 move.match_threshold
                 if detection_threshold is None
                 else float(detection_threshold)
             )
-            for index, end_time in enumerate(end_times):
+            samples = []
+            observations = []
+
+            if move.duration_beats > 0 and allowed_indices.size:
+                duration_beats = float(move.duration_beats)
+                for beat_index in allowed_indices:
+                    end_time = float(all_beats[beat_index])
+                    start_time = self._beat_time_at_position(
+                        float(beat_index) - duration_beats
+                    )
+                    if start_time < 0.0:
+                        continue
+                    if end_time < exclude_intro_sec:
+                        continue
+                    if end_time > scan_duration - exclude_outro_sec:
+                        continue
+                    window = self._slice_skeleton_by_time(
+                        skeleton,
+                        fps,
+                        start_time,
+                        end_time,
+                        frame_indices=frame_indices,
+                    )
+                    if len(window) < 5:
+                        continue
+                    sample = preprocess_for_model(
+                        window,
+                        target_len=move_library.target_len,
+                        in_channels=move_library.in_channels,
+                    )
+                    samples.extend([sample, mirror_preprocessed_sequence(sample)])
+                    observations.append(
+                        {
+                            "time": end_time,
+                            "duration": max(0.0, end_time - start_time),
+                            "duration_beats": duration_beats,
+                            "beat_index": int(beat_index),
+                        }
+                    )
+            else:
+                duration_sec = max(
+                    5.0 / max(float(fps), 1e-6),
+                    float(move.duration_sec),
+                )
+                end_time = duration_sec
+                while end_time <= video_duration + 1e-9:
+                    start_time = end_time - duration_sec
+                    if end_time < exclude_intro_sec:
+                        end_time += hop_sec
+                        continue
+                    if end_time > scan_duration - exclude_outro_sec:
+                        end_time += hop_sec
+                        continue
+                    window = self._slice_skeleton_by_time(
+                        skeleton,
+                        fps,
+                        start_time,
+                        end_time,
+                        frame_indices=frame_indices,
+                    )
+                    if len(window) < 5:
+                        end_time += hop_sec
+                        continue
+                    sample = preprocess_for_model(
+                        window,
+                        target_len=move_library.target_len,
+                        in_channels=move_library.in_channels,
+                    )
+                    samples.extend([sample, mirror_preprocessed_sequence(sample)])
+                    observations.append(
+                        {
+                            "time": end_time,
+                            "duration": duration_sec,
+                            "duration_beats": 0.0,
+                            "beat_index": None,
+                        }
+                    )
+                    end_time += hop_sec
+
+            if not samples:
+                continue
+            embeddings = model.embed(np.stack(samples, axis=0))
+            for index, observation in enumerate(observations):
                 score = move.best_similarity(embeddings[index * 2:index * 2 + 2])
                 if score >= threshold:
                     candidates.append(
                         {
                             "name": name,
                             "score": score,
-                            "time": end_time,
-                            "duration": move.duration_sec,
+                            **observation,
                         }
                     )
 
@@ -278,18 +445,21 @@ class AutoChoreographer:
                 continue
             kept.append(candidate)
 
-        all_beats = self.beat_grid.beat_times_sec
         if all_beats.size == 0:
             return []
-        allowed_indices = np.arange(len(all_beats), dtype=int)
-        if use_downbeats_only and len(allowed_indices) > 4:
-            allowed_indices = allowed_indices[::4]
-        allowed_beats = all_beats[allowed_indices]
+        if allowed_beats.size == 0:
+            allowed_indices = np.arange(len(all_beats), dtype=int)
+            allowed_beats = all_beats
 
         by_beat = {}
         for candidate in sorted(kept, key=lambda item: item["score"], reverse=True):
-            allowed_position = int(np.argmin(np.abs(allowed_beats - candidate["time"])))
-            beat_index = int(allowed_indices[allowed_position])
+            if candidate.get("beat_index") is not None:
+                beat_index = int(candidate["beat_index"])
+                if beat_index < 0 or beat_index >= len(all_beats):
+                    continue
+            else:
+                allowed_position = int(np.argmin(np.abs(allowed_beats - candidate["time"])))
+                beat_index = int(allowed_indices[allowed_position])
             beat_sec = float(all_beats[beat_index])
             if beat_index in by_beat:
                 continue
@@ -298,6 +468,7 @@ class AutoChoreographer:
                 beat_sec=beat_sec,
                 beat_index=beat_index,
                 scoring_window_sec=scoring_window_sec,
+                duration_beats=float(candidate.get("duration_beats", 0.0)),
                 intensity=float(np.clip(candidate["score"], 0.0, 1.0)),
                 label=f"match={candidate['score']:.3f}",
             )

@@ -32,7 +32,7 @@ from package.auto_choreographer import AutoChoreographer
 from package.chart import Chart, ChartMove, ScoringWindow, save_chart, load_chart
 from package.lib.dataset import preprocess_for_model
 from package.lib.protogcn_model import ProtoGCN
-from package.move_tables import MoveLibrary
+from package.move_tables import MoveLibrary, embed_sequence_variants
 from package.runtime import GameRuntime
 from package.scoring import ScoreEngine
 
@@ -75,6 +75,8 @@ def main() -> None:
 
     regular = regular_beat_times(bpm=120.0, offset_sec=0.25, duration_sec=2.25)
     assert np.allclose(regular, np.asarray([0.25, 0.75, 1.25, 1.75, 2.25]))
+    late_regular = regular_beat_times(bpm=120.0, offset_sec=2.0, duration_sec=3.0)
+    assert np.allclose(late_regular, np.asarray([2.0, 2.5, 3.0]))
     shifted_regular = regular_beat_times(bpm=60.0, offset_sec=-0.25, duration_sec=2.0)
     assert np.allclose(shifted_regular, np.asarray([0.75, 1.75]))
     print("Regular beat-grid generation: OK")
@@ -94,16 +96,20 @@ def main() -> None:
     model = ProtoGCN(in_channels=2, embed_dim=128)
     model_again = ProtoGCN(in_channels=2, embed_dim=128)
     lib = MoveLibrary()
-    lib.add_move(name="wave",  sequence=make_skel(80, 30, motion_type="wave",  seed=2),
-                 model=model, target_len=60, description="arm wave")
+    lib.add_move(name="wave", sequence=make_skel(80, 30, motion_type="wave", seed=2),
+                 model=model, target_len=60, description="arm wave",
+                 source_duration_sec=2.0, source_duration_beats=4.0)
     lib.add_move(name="squat", sequence=make_skel(80, 30, motion_type="squat", seed=3),
-                 model=model, target_len=60, description="body squat")
-    lib.add_move(name="wave",  sequence=make_skel(80, 30, motion_type="wave",  seed=4),
-                 model=model, target_len=60, description="arm wave, second example")
+                 model=model, target_len=60, description="body squat",
+                 source_duration_sec=2.0, source_duration_beats=4.0)
+    lib.add_move(name="wave", sequence=make_skel(80, 30, motion_type="wave", seed=4),
+                 model=model, target_len=60, description="arm wave, second example",
+                 source_duration_sec=2.0, source_duration_beats=4.0)
     print(f"Move library: {lib.list_moves()}")
     for name in lib.list_moves():
         print(f"  - {name}: source_count={lib.moves[name].source_count} "
               f"protos={lib.moves[name].proto_embeddings.shape}")
+    assert lib.moves["wave"].duration_beats == 4.0
 
     # Re-embed a dance snippet and verify self-similarity is highest.
     test_emb = model.embed(preprocess_for_model(
@@ -116,6 +122,22 @@ def main() -> None:
     assert ranked[0][0] == "wave", f"Expected wave first, got {ranked[0]}"
     assert ranked[0][1] > 0.9
     assert ranked[1][1] < 0.7, ranked
+    original_variants, _ = embed_sequence_variants(
+        make_skel(60, 30, motion_type="wave"),
+        model,
+        60,
+        2,
+        mirror=False,
+    )
+    mirrored_variants, _ = embed_sequence_variants(
+        make_skel(60, 30, motion_type="wave"),
+        model,
+        60,
+        2,
+        mirror=True,
+    )
+    assert original_variants.shape[0] == 1
+    assert mirrored_variants.shape[0] == 2
 
     # ---- 4. Build draft chart via AutoChoreographer --------------------
     chorg = AutoChoreographer(beat_grid=beat_grid,
@@ -148,6 +170,22 @@ def main() -> None:
     # With "wave" prototype and a wave player window, similarity should be high
     # (random init backbone -> expect high but maybe not >0.9).
     assert fs.similarity >= 0.0
+    original_best_match = lib.moves["wave"].best_match_indices
+    lib.moves["wave"].best_match_indices = lambda query: (0, 1, 1.0)
+    fs_mirror = se.score_move(fake_window, played_time_sec=first_move.beat_sec,
+                              move=first_move)
+    lib.moves["wave"].best_match_indices = original_best_match
+    assert fs_mirror.matched_mirror
+    assert fs_mirror.trajectory_score > 0.9
+    se_no_mirror = ScoreEngine(chart=draft, move_library=lib, model=model,
+                               target_len=60, in_channels=2,
+                               weights=(0.6, 0.25, 0.15),
+                               pass_threshold=0.4,
+                               mirror_enabled=False)
+    fs_no_mirror = se_no_mirror.score_move(fake_window, played_time_sec=first_move.beat_sec,
+                                           move=first_move)
+    assert not fs_no_mirror.mirror_enabled
+    assert not fs_no_mirror.matched_mirror
     # Force a miss by playing at a wildly off beat:
     bad_beat = first_move.beat_sec + first_move.scoring_window_sec + 5.0
     fs_bad = se.score_move(fake_window, played_time_sec=bad_beat, move=first_move)
@@ -178,6 +216,10 @@ def main() -> None:
         for name in lib.list_moves():
             assert lib2.moves[name].proto_embeddings.shape == lib.moves[name].proto_embeddings.shape
             assert lib2.moves[name].prototype_sequences.shape == lib.moves[name].prototype_sequences.shape
+            assert np.allclose(
+                lib2.moves[name].source_durations_beats,
+                lib.moves[name].source_durations_beats,
+            )
         assert lib2.target_len == 60
         assert np.allclose(model.embed(preprocess_for_model(
             make_skel(60, motion_type="wave"), 60, 2)[None]),
@@ -188,13 +230,20 @@ def main() -> None:
     detect_lib = MoveLibrary(target_len=60, in_channels=2, embed_dim=128)
     detect_model = detect_lib.create_model()
     wave_reference = make_skel(60, motion_type="wave")
-    detect_lib.add_move("wave", wave_reference, detect_model, source_fps=30)
+    detect_lib.add_move(
+        "wave",
+        wave_reference,
+        detect_model,
+        source_fps=30,
+        source_duration_sec=2.0,
+        source_duration_beats=4.0,
+    )
     detect_lib.moves["wave"].match_threshold = 0.90
     reference_dance = make_skel(600, motion_type="idle")
-    reference_dance[240:300] = wave_reference
+    reference_dance[240:360] = make_skel(120, motion_type="wave")
     detection_grid = BeatGrid(
-        bpm=120.0,
-        beat_times_sec=np.arange(0, 20.0, 0.5, dtype=np.float64),
+        bpm=60.0,
+        beat_times_sec=np.arange(0, 20.0, 1.0, dtype=np.float64),
         duration_sec=20.0,
     )
     detected_chart = AutoChoreographer(
@@ -210,7 +259,8 @@ def main() -> None:
     print("Detected trained moves:", [(m.move_name, m.beat_sec) for m in detected_chart.moves])
     assert len(detected_chart.moves) == 1
     assert detected_chart.moves[0].move_name == "wave"
-    assert abs(detected_chart.moves[0].beat_sec - 10.0) <= 0.5
+    assert detected_chart.moves[0].duration_beats == 4.0
+    assert abs(detected_chart.moves[0].beat_sec - 12.0) <= 1.0
 
     # ---- 9. Runtime keeps a move pending, then registers its best score once.
     class FakeExtractor:
@@ -219,7 +269,16 @@ def main() -> None:
 
     runtime_chart = Chart(
         title="runtime",
-        moves=[ChartMove("wave", beat_sec=5.0, beat_index=10, scoring_window_sec=0.5)],
+        bpm=60.0,
+        moves=[
+            ChartMove(
+                "wave",
+                beat_sec=5.0,
+                beat_index=5,
+                scoring_window_sec=0.5,
+                duration_beats=4.0,
+            )
+        ],
     )
     runtime = GameRuntime(
         chart=runtime_chart,
@@ -229,8 +288,10 @@ def main() -> None:
         visualize=False,
         audio_enabled=False,
     )
-    for timestamp, pose in zip(np.linspace(3.0, 5.0, 60), wave_reference):
+    assert abs(runtime._duration_for_move(runtime_chart.moves[0]) - 4.0) < 1e-6
+    for timestamp, pose in zip(np.linspace(1.0, 5.0, 60), wave_reference):
         runtime._append_pose(float(timestamp), pose)
+    assert len(runtime._window_for_move(5.0, runtime_chart.moves[0])) == 60
     runtime._update_scoring(4.50)
     runtime._update_scoring(4.51)  # debounce must not drop the pending move
     assert runtime._pending == [0]
@@ -242,6 +303,37 @@ def main() -> None:
     assert runtime.stats.n_miss == 0
     assert len(runtime.stats.judged) == 1
     print("Runtime best-window single registration: OK")
+
+    # ---- 10. Runtime buffer must not truncate long beat-scaled windows.
+    long_chart = Chart(
+        title="long runtime",
+        bpm=30.0,
+        moves=[
+            ChartMove(
+                "wave",
+                beat_sec=20.0,
+                beat_index=10,
+                scoring_window_sec=0.5,
+                duration_beats=8.0,
+            )
+        ],
+    )
+    long_runtime = GameRuntime(
+        chart=long_chart,
+        move_library=detect_lib,
+        model=detect_model,
+        extractor=FakeExtractor(),
+        visualize=False,
+        audio_enabled=False,
+    )
+    assert abs(long_runtime._duration_for_move(long_chart.moves[0]) - 16.0) < 1e-6
+    for timestamp, pose in zip(np.linspace(4.0, 20.0, 240), make_skel(240, motion_type="wave")):
+        long_runtime._append_pose(float(timestamp), pose)
+    long_window = long_runtime._window_for_move(20.0, long_chart.moves[0])
+    assert long_window is not None
+    assert len(long_window) == 240
+    assert long_runtime._buffer_pose_cap >= 240
+    print("Runtime long beat-window buffering: OK")
 
     print("\nALL E2E ASSERTIONS PASSED")
 

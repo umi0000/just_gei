@@ -24,7 +24,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from .lib.skeleton_extractor import SkeletonExtractor
-from .lib.dataset import preprocess_for_model
+from .lib.dataset import mirror_preprocessed_sequence, preprocess_for_model
 from .lib.protogcn_model import ProtoGCN
 from .chart import Chart, ChartMove
 from .move_tables import MoveTable, MoveLibrary, embed_sequence_variants
@@ -42,6 +42,13 @@ class FrameScore:
     action: str = ""
     detected_action: str = ""
     detected_similarity: float = 0.0
+    pose_quality: float = 0.0
+    timing_gate: float = 0.0
+    trajectory_available: bool = False
+    mirror_enabled: bool = True
+    matched_mirror: bool = False
+    played_time_sec: float = 0.0
+    debug_reason: str = ""
 
     def as_tuple(self) -> Tuple[float, float, float, float, float, str]:
         return (self.similarity, self.beat_error_sec, self.beat_score,
@@ -74,12 +81,14 @@ class ScoreEngine:
         pass_threshold: float = 0.5,
         target_len: int = 60,
         in_channels: int = 2,
+        mirror_enabled: bool = True,
     ) -> None:
         self.chart = chart
         self.library = move_library
         self.model = model
         self.target_len = target_len
         self.in_channels = in_channels
+        self.mirror_enabled = bool(mirror_enabled)
         self.pass_threshold = pass_threshold
         w = np.asarray(weights, dtype=np.float32)
         self.weights = w / w.sum() if w.sum() > 0 else w
@@ -126,6 +135,7 @@ class ScoreEngine:
                 self.model,
                 self.target_len,
                 self.in_channels,
+                mirror=self.mirror_enabled,
             )
             ranked = self.library.match(embeddings)
             if ranked:
@@ -136,10 +146,12 @@ class ScoreEngine:
         mt: Optional[MoveTable] = self.library.moves.get(move.move_name)
         proto_idx = -1
         query_idx = 0
+        matched_mirror = False
         if mt is None or embeddings is None:
             sim = 0.0
         else:
             proto_idx, query_idx, sim = mt.best_match_indices(embeddings)
+            matched_mirror = self.mirror_enabled and query_idx == 1
         # Beat timing error -> score.
         beat_err = abs(played_time_sec - move.beat_sec)
         if move.scoring_window_sec <= 0.0001:
@@ -156,7 +168,10 @@ class ScoreEngine:
             and variants is not None
             and 0 <= proto_idx < len(mt.prototype_sequences)
         ):
-            reference_trajectory = trajectory_from_skeleton(mt.prototype_sequences[proto_idx])
+            reference_sequence = mt.prototype_sequences[proto_idx]
+            if matched_mirror:
+                reference_sequence = mirror_preprocessed_sequence(reference_sequence)
+            reference_trajectory = trajectory_from_skeleton(reference_sequence)
             player_for_trajectory = variants[query_idx]
             trajectory_available = True
         if trajectory_available:
@@ -187,6 +202,12 @@ class ScoreEngine:
             action=move.move_name,
             detected_action=detected_action,
             detected_similarity=float(detected_similarity),
+            pose_quality=float(pose_quality),
+            timing_gate=float(timing_gate),
+            trajectory_available=bool(trajectory_available),
+            mirror_enabled=bool(self.mirror_enabled),
+            matched_mirror=bool(matched_mirror),
+            played_time_sec=float(played_time_sec),
         )
 
     # ------------------------------------------------------------------

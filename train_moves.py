@@ -2,11 +2,12 @@
 
 Usage
 -----
-    # Each --add takes NAME VIDEO IN OUT DESCRIPTION.
+    # Each --add takes NAME VIDEO IN_BEAT OUT_BEAT DESCRIPTION.
     python train_moves.py data/ref_moves \\
-        --add wave demos/wave1.mp4 5 75 "front wave" \\
-        --add wave demos/wave2.mp4 10 80 "side wave" \\
-        --add punch demos/punch.mp4 0 60 "punch"
+        --bpm 120 --bpm-multiplier 1.0 --beat-offset-sec 0.25 \\
+        --add wave demos/wave1.mp4 0 8 "front wave" \\
+        --add wave demos/wave2.mp4 16 24 "side wave" \\
+        --add punch demos/punch.mp4 24 32 "punch"
 
 All entries with the same ``--add`` name are merged into a single MoveTable.
 The trained move library is saved (and merged with whatever is already on disk).
@@ -15,6 +16,7 @@ The trained move library is saved (and merged with whatever is already on disk).
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from collections import defaultdict
@@ -30,14 +32,40 @@ from package.move_tables import (
 )
 
 
+def beat_to_seconds(beat: float, bpm: float, offset_sec: float) -> float:
+    """Map a beat index to source-video time in seconds."""
+    return float(offset_sec) + float(beat) * 60.0 / float(bpm)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train reference moves from demo videos.")
     parser.add_argument("move_library_dir", help="Directory to save the MoveTable .npz files.")
     parser.add_argument("--add", nargs=5, action="append",
-                        metavar=("NAME", "VIDEO", "IN", "OUT", "DESCRIPTION"),
+                        metavar=("NAME", "VIDEO", "IN_BEAT", "OUT_BEAT", "DESCRIPTION"),
                         help="Add a video clip as a new (or appended) move entry. "
-                             "IN/OUT are frame indices.",
+                             "IN_BEAT/OUT_BEAT are beat indices on the source "
+                             "video beat grid.",
                         default=[])
+    parser.add_argument(
+        "--bpm",
+        type=float,
+        default=None,
+        help="Source video song BPM before applying --bpm-multiplier.",
+    )
+    parser.add_argument(
+        "--bpm-multiplier",
+        type=float,
+        default=1.0,
+        help="Multiply --bpm before converting training beat indices to "
+             "seconds. Use 2.0 for double-time training videos or 0.5 for "
+             "half-time training videos.",
+    )
+    parser.add_argument(
+        "--beat-offset-sec",
+        type=float,
+        default=None,
+        help="Source video beat 0 offset in seconds.",
+    )
     parser.add_argument("--embed-dim", type=int, default=None)
     parser.add_argument("--target-len", type=int, default=None)
     parser.add_argument("--in-channels", type=int, default=None, choices=[2, 3])
@@ -102,12 +130,37 @@ def main() -> None:
     if not args.add:
         print("No --add entries given. Use --help.")
         return
+    if args.bpm is None or args.bpm <= 0:
+        parser.error("--bpm must be provided and > 0 when training beat-based moves.")
+    if args.bpm_multiplier <= 0:
+        parser.error("--bpm-multiplier must be greater than 0")
+    if args.beat_offset_sec is None:
+        parser.error("--beat-offset-sec must be provided when training beat-based moves.")
+    effective_bpm = args.bpm * args.bpm_multiplier
+    print(
+        f"Training beat grid: raw_bpm={args.bpm:.3f} "
+        f"multiplier={args.bpm_multiplier:g} effective_bpm={effective_bpm:.3f} "
+        f"beat_offset={args.beat_offset_sec:.3f}s"
+    )
 
     entries_by_video = defaultdict(list)
     for entry in args.add:
-        name, video, in_frame_str, out_frame_str, desc = entry
+        name, video, in_beat_str, out_beat_str, desc = entry
+        try:
+            in_beat = float(in_beat_str)
+            out_beat = float(out_beat_str)
+        except ValueError:
+            parser.error(
+                f"--add beat indices must be numbers, got "
+                f"IN_BEAT={in_beat_str!r} OUT_BEAT={out_beat_str!r}"
+            )
+        if out_beat <= in_beat:
+            parser.error(
+                f"--add OUT_BEAT must be greater than IN_BEAT for '{name}', "
+                f"got {in_beat} -> {out_beat}"
+            )
         entries_by_video[video].append(
-            (name, int(in_frame_str), int(out_frame_str), desc)
+            (name, in_beat, out_beat, desc)
         )
 
     extracted = {}
@@ -117,19 +170,33 @@ def main() -> None:
             if not os.path.exists(video):
                 print(f"  ! Skipping (video missing): {video}")
                 continue
-            skel, fps = extractor.extract_from_video(video)
+            skel, fps, frame_indices = extractor.extract_from_video(
+                video, return_frame_indices=True
+            )
             extracted[video] = (skel, fps)
             if skel.shape[0] == 0:
                 print(f"  ! No poses found in {video}")
                 continue
 
-            for name, in_frame, out_frame, desc in entries:
-                start = max(0, in_frame)
-                end = min(len(skel), out_frame)
+            for name, in_beat, out_beat, desc in entries:
+                in_sec = beat_to_seconds(in_beat, effective_bpm, args.beat_offset_sec)
+                out_sec = beat_to_seconds(out_beat, effective_bpm, args.beat_offset_sec)
+                in_frame = int(math.floor(in_sec * fps))
+                out_frame = int(math.ceil(out_sec * fps))
+                selected = (frame_indices >= in_frame) & (frame_indices < out_frame)
+                selected_indices = selected.nonzero()[0]
+                if selected_indices.size:
+                    start = int(selected_indices[0])
+                    end = int(selected_indices[-1]) + 1
+                else:
+                    start = 0
+                    end = 0
                 if end - start < 5:
                     print(
-                        f"  ! Skipping '{name}': [{in_frame}-{out_frame}] leaves "
-                        f"fewer than 5 detected-pose frames"
+                        f"  ! Skipping '{name}': beats {in_beat:g}-{out_beat:g} "
+                        f"({in_sec:.3f}s-{out_sec:.3f}s, frames "
+                        f"[{in_frame}-{out_frame}]) leaves fewer than 5 "
+                        f"detected-pose frames"
                     )
                     continue
                 seq = skel[start:end]
@@ -139,12 +206,17 @@ def main() -> None:
                     model=model,
                     description=desc,
                     source_fps=fps,
+                    source_duration_sec=out_sec - in_sec,
+                    source_duration_beats=out_beat - in_beat,
                     match_threshold=args.match_threshold,
                 )
                 successful.append((name, video, start, end))
                 print(
                     f"  + Added '{name}' example from {os.path.basename(video)} "
-                    f"[{start}-{end}]  source_count={lib.moves[name].source_count}"
+                    f"beats {in_beat:g}-{out_beat:g} "
+                    f"({in_sec:.3f}s-{out_sec:.3f}s) -> video frames "
+                    f"[{in_frame}-{out_frame}], pose rows [{start}-{end}] "
+                    f"source_count={lib.moves[name].source_count}"
                 )
 
     if not successful:

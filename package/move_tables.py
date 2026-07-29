@@ -41,6 +41,9 @@ class MoveTable:
     source_durations_sec: np.ndarray = field(
         default_factory=lambda: np.empty((0,), dtype=np.float32)
     )
+    source_durations_beats: np.ndarray = field(
+        default_factory=lambda: np.empty((0,), dtype=np.float32)
+    )
     match_threshold: float = DEFAULT_MATCH_THRESHOLD
 
     @property
@@ -48,6 +51,12 @@ class MoveTable:
         if self.source_durations_sec.size:
             return float(np.median(self.source_durations_sec))
         return self.target_len / 30.0
+
+    @property
+    def duration_beats(self) -> float:
+        if self.source_durations_beats.size:
+            return float(np.median(self.source_durations_beats))
+        return 0.0
 
     def similarities(self, query: np.ndarray) -> np.ndarray:
         """Cosine similarities for one or more query orientations."""
@@ -85,11 +94,15 @@ def embed_sequence_variants(
     model: ProtoGCN,
     target_len: int,
     in_channels: int,
+    mirror: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return preprocessed original/mirrored sequences and their embeddings."""
+    """Return preprocessed original and optionally mirrored embeddings."""
     sample = preprocess_for_model(sequence, target_len=target_len, in_channels=in_channels)
-    mirrored = mirror_preprocessed_sequence(sample)
-    variants = np.stack([sample, mirrored], axis=0)
+    if mirror:
+        mirrored = mirror_preprocessed_sequence(sample)
+        variants = np.stack([sample, mirrored], axis=0)
+    else:
+        variants = sample[None, ...]
     return variants, model.embed(variants)
 
 
@@ -161,6 +174,8 @@ class MoveLibrary:
         target_len: Optional[int] = None,
         description: str = "",
         source_fps: float = 30.0,
+        source_duration_sec: Optional[float] = None,
+        source_duration_beats: Optional[float] = None,
         match_threshold: Optional[float] = None,
     ) -> None:
         """Preprocess, embed and retain one labeled reference sequence."""
@@ -176,7 +191,16 @@ class MoveLibrary:
             sequence, target_len=self.target_len, in_channels=self.in_channels
         )
         emb = model.embed(sample[None, ...])[0]
-        duration = len(sequence) / max(float(source_fps), 1e-6)
+        duration = (
+            float(source_duration_sec)
+            if source_duration_sec is not None
+            else len(sequence) / max(float(source_fps), 1e-6)
+        )
+        duration_beats = (
+            np.asarray([], dtype=np.float32)
+            if source_duration_beats is None
+            else np.asarray([float(source_duration_beats)], dtype=np.float32)
+        )
 
         if name in self.moves:
             move = self.moves[name]
@@ -189,6 +213,10 @@ class MoveLibrary:
             move.source_durations_sec = np.append(
                 move.source_durations_sec, np.float32(duration)
             )
+            if source_duration_beats is not None:
+                move.source_durations_beats = np.append(
+                    move.source_durations_beats, np.float32(source_duration_beats)
+                )
             move.source_count += 1
             if description:
                 move.description = description
@@ -207,6 +235,7 @@ class MoveLibrary:
                 encoder_version=self.encoder_version,
                 prototype_sequences=sample[None].astype(np.float32),
                 source_durations_sec=np.asarray([duration], dtype=np.float32),
+                source_durations_beats=duration_beats,
                 match_threshold=float(
                     DEFAULT_MATCH_THRESHOLD if match_threshold is None else match_threshold
                 ),
@@ -286,6 +315,7 @@ class MoveLibrary:
                 encoder_version=str(move.encoder_version),
                 prototype_sequences=move.prototype_sequences.astype(np.float32),
                 source_durations_sec=move.source_durations_sec.astype(np.float32),
+                source_durations_beats=move.source_durations_beats.astype(np.float32),
                 match_threshold=float(move.match_threshold),
             )
 
@@ -349,6 +379,11 @@ class MoveLibrary:
                 if "source_durations_sec" in data.files
                 else np.empty((0,), dtype=np.float32)
             )
+            durations_beats = (
+                data["source_durations_beats"].astype(np.float32)
+                if "source_durations_beats" in data.files
+                else np.empty((0,), dtype=np.float32)
+            )
             self.moves[name] = MoveTable(
                 name=name,
                 embed_dim=embed_dim,
@@ -361,6 +396,7 @@ class MoveLibrary:
                 encoder_version=encoder_version,
                 prototype_sequences=sequences,
                 source_durations_sec=durations,
+                source_durations_beats=durations_beats,
                 match_threshold=(
                     float(data["match_threshold"])
                     if "match_threshold" in data.files

@@ -3,8 +3,9 @@
 Built on top of librosa's tempo/onset utilities. The output is a small
 :class:`BeatGrid` (constant BPM, beat timestamps) plus a sorted list of onset
 times for sections where the BPM grid is too sparse (instrumentals, free
-sections). All times in seconds. When a beat offset is provided, the beat grid
-uses a deterministic ``offset + n * 60 / bpm`` timeline.
+sections). All times in seconds. A BPM multiplier can convert the detected
+song tempo into the effective chart/play tempo. When a beat offset is provided,
+the beat grid uses a deterministic ``offset + n * 60 / bpm`` timeline.
 """
 
 from __future__ import annotations
@@ -89,6 +90,7 @@ def analyze_song(
     max_bpm: float = 250.0,
     min_bpm: float = 60.0,
     beat_offset_sec: Optional[float] = None,
+    bpm_multiplier: float = 1.0,
 ) -> Tuple[BeatGrid, np.ndarray]:
     """Analyze an audio file and return (BeatGrid, onsets_sec).
 
@@ -106,7 +108,11 @@ def analyze_song(
         stable.
     beat_offset_sec : float, optional
         If provided, generate beat times from ``offset + n * 60 / bpm`` using
-        the estimated BPM instead of librosa's per-beat timestamps.
+        the effective BPM instead of librosa's per-beat timestamps.
+    bpm_multiplier : float
+        Multiply the detected BPM before building the chart beat grid. For
+        example, ``2.0`` creates a double-time chart and ``0.5`` creates a
+        half-time chart.
 
     Returns
     -------
@@ -133,12 +139,23 @@ def analyze_song(
         tempo /= 2.0
     while tempo > 0 and tempo < min_bpm:
         tempo *= 2.0
-    if beat_offset_sec is None:
-        beat_times = librosa.frames_to_time(beat_frames, sr=sr_loaded)
+    bpm_multiplier = float(bpm_multiplier)
+    if bpm_multiplier <= 0:
+        raise ValueError("bpm_multiplier must be greater than 0")
+
+    raw_beat_times = librosa.frames_to_time(beat_frames, sr=sr_loaded)
+    effective_tempo = tempo * bpm_multiplier
+    if beat_offset_sec is None and abs(bpm_multiplier - 1.0) <= 1e-9:
+        beat_times = raw_beat_times
     else:
+        offset = (
+            float(beat_offset_sec)
+            if beat_offset_sec is not None
+            else float(raw_beat_times[0]) if raw_beat_times.size else 0.0
+        )
         beat_times = regular_beat_times(
-            bpm=tempo,
-            offset_sec=float(beat_offset_sec),
+            bpm=effective_tempo,
+            offset_sec=offset,
             duration_sec=duration,
         )
 
@@ -150,7 +167,7 @@ def analyze_song(
                                            delta=0.5, wait=10)
     onset_times = librosa.frames_to_time(onset_frames, sr=sr_loaded)
 
-    grid = BeatGrid(bpm=tempo, beat_times_sec=beat_times.astype(np.float64),
+    grid = BeatGrid(bpm=effective_tempo, beat_times_sec=beat_times.astype(np.float64),
                     duration_sec=duration)
     return grid, onset_times.astype(np.float64)
 
@@ -158,14 +175,16 @@ def analyze_song(
 def regular_beat_times(bpm: float, offset_sec: float, duration_sec: float) -> np.ndarray:
     """Generate a regular beat timeline: offset + n * 60 / bpm.
 
-    Beats outside [0, duration_sec] are excluded, so negative offsets are
+    ``offset_sec`` is the time of beat index 0. The generated grid only uses
+    n >= 0, so positive offsets do not create earlier negative-index beats.
+    Beats outside [0, duration_sec] are excluded, so negative offsets are still
     supported while the persisted grid remains inside the song timeline.
     """
     bpm = float(bpm)
     if bpm <= 0:
         return np.empty((0,), dtype=np.float64)
     interval = 60.0 / bpm
-    start_n = int(np.ceil((0.0 - float(offset_sec)) / interval))
+    start_n = max(0, int(np.ceil((0.0 - float(offset_sec)) / interval)))
     end_n = int(np.floor((float(duration_sec) - float(offset_sec)) / interval))
     if end_n < start_n:
         return np.empty((0,), dtype=np.float64)

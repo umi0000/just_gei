@@ -51,6 +51,30 @@ def main() -> None:
                         help="Output device index or name substring for sounddevice.")
     parser.add_argument("--list-audio-devices", action="store_true",
                         help="List available output audio devices and exit.")
+    parser.add_argument(
+        "--debug-hud",
+        action="store_true",
+        help="Show detailed scoring diagnostics on the camera window.",
+    )
+    parser.add_argument(
+        "--debug-terminal",
+        action="store_true",
+        help="Print scoring diagnostics to stdout once after each judged move.",
+    )
+    parser.add_argument(
+        "--input-latency-sec",
+        type=float,
+        default=0.0,
+        help="Shift scoring time for delayed camera/OBS input. Positive values "
+             "mean the camera feed lags behind the chart audio.",
+    )
+    parser.add_argument(
+        "--mirror",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Allow mirrored pose matching during play. Use --no-mirror when the "
+             "camera/OBS feed already has the same left-right orientation as training.",
+    )
     args = parser.parse_args()
 
     if args.list_audio_devices:
@@ -99,6 +123,7 @@ def main() -> None:
             "(these entries will always miss)",
         )
 
+    print(f"Mirror matching: {'on' if args.mirror else 'off'}")
     print("Starting runtime... press q/Esc to quit.")
     runtime = GameRuntime(chart=chart, move_library=lib, model=model,
                           cam_index=args.cam, window_frames=args.window_frames,
@@ -106,7 +131,11 @@ def main() -> None:
                           visualize=True,
                           audio_enabled=not args.no_audio,
                           audio_volume=args.audio_volume,
-                          audio_device=args.audio_device)
+                          audio_device=args.audio_device,
+                          debug_hud=args.debug_hud,
+                          debug_terminal=args.debug_terminal,
+                          input_latency_sec=args.input_latency_sec,
+                          mirror_enabled=args.mirror)
     stats = runtime.run(max_seconds=args.max_seconds)
 
     pv = (stats.n_hit / max(1, stats.n_hit + stats.n_miss)) * 100.0

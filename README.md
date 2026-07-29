@@ -180,10 +180,11 @@ python play_chart.py --chart data/charts/song.chart.json --move-library data/ref
 
 ```bash
 python train_moves.py data/ref_moves --override \
-  --add start demos/i_know.mp4 IN OUT "longmao_start"
+  --bpm 120 --bpm-multiplier 1.0 --beat-offset-sec 0.0 \
+  --add start demos/i_know.mp4 IN_BEAT OUT_BEAT "longmao_start"
 ```
 
-把 `IN`、`OUT` 替换成原来训练 `start` 时使用的骨骼帧范围。
+把 `IN_BEAT`、`OUT_BEAT` 替换成训练源视频里这个动作的起止拍号。
 
 本地样例有一个需要注意的点：谱面里的动作名必须和动作库里的名字一致。
 例如谱面里如果是 `reference`，但 `data/ref_moves/` 里只有
@@ -214,31 +215,43 @@ python edit_chart.py --chart data/charts/song.chart.json --move-library data/ref
 
 ```bash
 python train_moves.py data/ref_moves \
-  --add NAME VIDEO IN OUT DESCRIPTION
+  --bpm BPM --bpm-multiplier MULTIPLIER --beat-offset-sec OFFSET_SEC \
+  --add NAME VIDEO IN_BEAT OUT_BEAT DESCRIPTION
 ```
 
 参数含义：
 
 - `data/ref_moves`：动作库输出目录。
+- `--bpm`：训练源视频对应音乐的原始 BPM。
+- `--bpm-multiplier`：训练视频实际打拍倍率。实际训练 BPM =
+  `--bpm × --bpm-multiplier`；二倍速打填 `2.0`，半速打填 `0.5`。
+- `--beat-offset-sec`：训练源视频第 0 拍相对视频开头的秒数。
 - `NAME`：动作名，例如 `wave`、`squat`、`start`。
 - `VIDEO`：包含该动作的视频。
-- `IN` / `OUT`：截取片段的起止帧索引。
+- `IN_BEAT` / `OUT_BEAT`：截取片段的起止拍号，可写小数。
 - `DESCRIPTION`：描述文本，会写进动作库元数据。
+
+训练脚本会先算 `effective_bpm = bpm × bpm_multiplier`，再用
+`offset + beat * 60 / effective_bpm` 把拍号换成秒，并根据视频 fps 换成对应的
+视频时间轴帧。动作库会同时保存这个动作占了几拍，后续制谱和游玩会按目标歌曲
+BPM 自动伸缩动作窗口。
 
 示例：从两个视频片段训练两个动作。
 
 ```bash
 python train_moves.py data/ref_moves \
-  --add wave demos/wave1.mp4 5 75 "arm wave" \
-  --add squat demos/squat.mp4 0 60 "body squat"
+  --bpm 120 --bpm-multiplier 1.0 --beat-offset-sec 0.25 \
+  --add wave demos/wave1.mp4 0 4 "arm wave" \
+  --add squat demos/squat.mp4 8 12 "body squat"
 ```
 
 同一个 `NAME` 可以重复添加，程序会把多个样例合并到同一个动作条目里：
 
 ```bash
 python train_moves.py data/ref_moves \
-  --add wave demos/wave1.mp4 5 75 "arm wave front view" \
-  --add wave demos/wave2.mp4 10 90 "arm wave side view"
+  --bpm 120 --bpm-multiplier 1.0 --beat-offset-sec 0.25 \
+  --add wave demos/wave1.mp4 0 4 "arm wave front view" \
+  --add wave demos/wave2.mp4 16 20 "arm wave side view"
 ```
 
 常用参数：
@@ -257,9 +270,9 @@ python train_moves.py data/ref_moves \
 
 - 视频里尽量让完整身体入镜。
 - 光线要足，背景不要太乱。
-- 动作片段尽量只包含一个明确动作。
-- `IN` / `OUT` 当前按提取出的骨架序列切片；如果视频每帧都能识别到人，
-  它基本等同于原视频帧号。
+- 动作片段尽量只包含一个明确动作短语，例如 4 拍、8 拍或 16 拍。
+- `IN_BEAT` / `OUT_BEAT` 要贴合动作相位，尽量从动作准备位后的第一拍开始，
+  到动作完成或回到下一段准备位的拍点结束。
 
 ### 第 2 步：生成草稿谱面
 
@@ -277,10 +290,10 @@ python create_chart.py \
 
 输出是一个 JSON 谱面文件。自动制谱会做这些事：
 
-- 用 `librosa` 估计 BPM；如果提供 `--beat-offset-sec`，拍点按
-  `offset + n * 60 / bpm` 生成规则 beat grid。
+- 用 `librosa` 估计原始 BPM，再乘以 `--bpm-multiplier` 得到实际游玩 BPM。
+  如果提供 `--beat-offset-sec`，拍点按 `offset + n * 60 / bpm` 生成规则 beat grid。
 - 用 MediaPipe 从参考舞蹈视频里提取骨架。
-- 按每个训练动作的真实时长滑动扫描完整参考视频。
+- 按每个训练动作的 beat 时值，在目标歌曲 BPM 下截取对应长度的参考视频窗口。
 - 同时比较正常和镜像姿态，拒绝低于动作阈值的窗口。
 - 对连续重复命中做时间去重，再吸附到歌曲拍点并写入真实动作名。
 
@@ -291,10 +304,12 @@ python create_chart.py \
 
 - `--no-downbeats-only`：默认只在每 4 拍的强拍上放动作；加这个参数后可以在所有拍点放动作。
 - `--beat-offset-sec 0.5`：第一拍 offset，单位秒。提供后使用规则拍点：
-  `offset + n * 60 / bpm`。
+  `offset + n * 60 / 实际BPM`。
+- `--bpm-multiplier 2.0`：BPM 倍率。实际游玩 BPM =
+  原始检测 BPM × 倍率；低 BPM 歌可用 `2.0`，高 BPM 歌可用 `0.5`。
 - `--min-quantile 0.55`：动作能量阈值。越高，生成的动作越少。
 - `--detection-threshold 0.85`：临时覆盖动作库中校准好的检测阈值。
-- `--detection-hop-sec 0.1`：动作扫描步长，越小越精确但越慢。
+- `--detection-hop-sec 0.1`：旧秒长动作库的扫描步长；beat-based 动作会直接在拍点上检测。
 - `--detection-cooldown-sec 1.5`：覆盖自动去重间隔；默认使用动作自身时长。
 - `--scoring-window-sec 0.5`：命中窗口半宽，`0.5` 表示目标时间前后 0.5 秒内都可判定。
 - `--exclude-intro-sec 4.0`：开头多少秒不生成动作。
@@ -308,6 +323,7 @@ python create_chart.py \
   --dance demos/full_reference_dance.mp4 \
   --move-library data/ref_moves \
   --out data/charts/song_dense.chart.json \
+  --bpm-multiplier 2.0 \
   --no-downbeats-only \
   --min-quantile 0.35 \
   --scoring-window-sec 0.6
@@ -387,7 +403,7 @@ python play_chart.py \
 常用参数：
 
 - `--cam 0`：摄像头编号。
-- `--window-frames 60`：姿态缓存的基础容量；动作窗口按实际秒数截取。
+- `--window-frames 60`：姿态缓存的基础容量；动作窗口优先按动作拍长和当前 BPM 截取。
 - `--pass-threshold 0.5`：总分达到多少算 HIT。
 - `--embed-dim`、`--in-channels`、`--model-seed`：仅用于兼容性检查；实际值从动作库清单读取。
 - `--max-seconds 10`：运行指定秒数后自动退出，方便调试。
@@ -395,6 +411,10 @@ python play_chart.py \
 - `--audio-volume 1.0`：音乐音量倍率。
 - `--audio-device 3`：手动指定输出设备编号或名称片段；默认不传，跟随系统默认输出。
 - `--list-audio-devices`：列出可用输出设备后退出。
+- `--debug-hud`：在摄像头画面上显示当前动作、动作窗口、pose 数量、分数拆解和 MISS 原因。
+- `--debug-terminal`：每个动作判定结束后，把该动作的 debug 信息输出到终端 stdout。
+- `--input-latency-sec 0.2`：摄像头或 OBS 虚拟摄像头比音乐慢时使用。正数表示输入画面滞后于谱面音频。
+- `--mirror` / `--no-mirror`：是否允许游玩时匹配左右镜像动作；默认开启。画面方向已经和训练视频一致时，可以用 `--no-mirror` 关闭。
 
 运行时会自动播放 `chart.audio_path` 指向的音乐，并使用音频播放时间作为判定时间。
 窗口中按 `Space` 可以暂停 / 继续，按 `q` 或 `Esc` 退出。
@@ -419,6 +439,7 @@ python play_chart.py \
       "beat_sec": 12.5,
       "beat_index": 24,
       "scoring_window_sec": 0.5,
+      "duration_beats": 4.0,
       "intensity": 0.8,
       "label": ""
     }
@@ -444,7 +465,11 @@ python play_chart.py \
 - `beat_sec`：目标命中时间，单位秒。
 - `beat_index`：目标拍点编号。
 - `scoring_window_sec`：命中窗口半宽。
+- `duration_beats`：动作占几拍。大于 0 时，运行时会用当前谱面 BPM 换算动作窗口秒长。
 - `beat_grid`：整首歌的拍点列表。
+
+`bpm` 和 `beat_grid.bpm` 保存的是已经乘过 `--bpm-multiplier` 的实际游玩 BPM；
+`play_chart.py` 会直接使用这个值，不需要再传倍率。
 
 ## 计分方式
 
@@ -514,6 +539,28 @@ just_dance_like/models/pose_landmarker.task
 - 参考动作视频和玩家动作差异太大。
 - 训练片段截取范围不准，里面包含了太多无关动作。
 - 音乐播放设备不可用，程序退回了无声计时模式，开始时间没有对齐。
+
+调试时建议加 `--debug-hud`，或者用 `--debug-terminal` 在每个动作结算后输出到终端：
+
+```bash
+python play_chart.py \
+  --chart data/charts/song_edited.chart.json \
+  --move-library data/ref_moves \
+  --cam 0 \
+  --debug-terminal
+```
+
+debug 信息里会显示：
+
+- `poses`：当前动作窗口内可用 pose 数；如果低于 5，会显示 `no_window`。
+- `sim`：当前窗口和期望动作的相似度。
+- `traj`：动作轨迹方向一致性。
+- `beat` / `err`：当前评估时间离目标拍点的分数和秒误差。
+- `detected`：模型最像的动作名；如果它不是 expected，说明动作类别混淆。
+- `reason`：当前 HIT/MISS 的主要原因。
+
+如果 `sim` 很高但 `beat` 很低，优先检查音频/摄像头同步；OBS 虚拟摄像头常见延迟可用
+`--input-latency-sec` 试着补偿。
 
 ### 编辑器或运行时没有声音
 
@@ -589,7 +636,7 @@ $env:MPLCONFIGDIR = "$PWD\.cache\matplotlib"
 
 ### `create_chart.py --move-library` 检测出太多或太少动作怎么办？
 
-先检查训练的 `IN/OUT` 是否只覆盖一个完整动作。误检较多时提高
+先检查训练的 `IN_BEAT/OUT_BEAT` 是否只覆盖一个完整动作短语。误检较多时提高
 `--detection-threshold` 或 `--detection-cooldown-sec`；漏检时小幅降低阈值。
 更稳妥的做法是给同一动作添加多个样本，并保留自动背景校准。
 
@@ -603,7 +650,11 @@ python -m py_compile \
   create_chart.py \
   edit_chart.py \
   train_moves.py \
+  package/auto_choreographer.py \
   package/audio_playback.py \
+  package/chart.py \
+  package/lib/skeleton_extractor.py \
+  package/move_tables.py \
   package/runtime.py \
   package/scoring.py
 ```
