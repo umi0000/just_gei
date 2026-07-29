@@ -31,7 +31,7 @@ def main() -> None:
                         help="Directory with trained MoveTable .npz files.")
     parser.add_argument("--cam", type=int, default=0, help="Webcam index (0 default).")
     parser.add_argument("--window-frames", type=int, default=60)
-    parser.add_argument("--pass-threshold", type=float, default=0.5)
+    parser.add_argument("--pass-threshold", type=float, default=0.4)
     parser.add_argument(
         "--embed-dim", type=int, default=None,
         help="Optional compatibility check; the library manifest is authoritative.",

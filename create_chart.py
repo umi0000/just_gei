@@ -67,8 +67,8 @@ def main() -> None:
         "--detection-cooldown-sec", type=float, default=None,
         help="Minimum time between detected actions (default: reference duration).",
     )
-    parser.add_argument("--exclude-intro-sec", type=float, default=4.0)
-    parser.add_argument("--exclude-outro-sec", type=float, default=4.0)
+    parser.add_argument("--exclude-intro-sec", type=float, default=0.0)
+    parser.add_argument("--exclude-outro-sec", type=float, default=0.0)
     args = parser.parse_args()
     if args.bpm_multiplier <= 0:
         parser.error("--bpm-multiplier must be greater than 0")

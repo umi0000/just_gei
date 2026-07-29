@@ -1,17 +1,8 @@
 # Just-Dance-Like
 
-一个基于摄像头人体骨架的舞蹈节奏游戏原型，玩法目标类似 *Just Dance*：
+一个基于摄像头人体骨架的舞蹈节奏游戏原型，玩法目标类似 *Just Dance*，但是**地下艺**）
 玩家站在摄像头前跳舞，程序实时提取人体姿态，把最近一段动作和谱面中的
 参考动作进行比较，然后给出分数、连击和命中反馈。
-
-当前项目更准确地说是一个 **MVP 制谱 + 游玩工具包**，不是完整商业游戏：
-
-- 可以从歌曲和参考舞蹈视频生成草稿谱面。
-- 可以训练一个小型参考动作库，例如 `wave`、`squat`、`start`。
-- 可以用 OpenCV 编辑谱面、改动作名、调整命中窗口。
-- 可以在编辑器和游玩运行时直接播放谱面引用的音乐。
-- 可以打开摄像头实时识别人体 Pose，并按音乐时间打分。
-- 动作编码器使用确定性的姿态、速度和位移描述；动作库会记录编码器版本和参数。
 
 ## 运行原理
 
@@ -116,9 +107,9 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-不要直接在 zsh 里运行没有引号的 `pip install numpy>=1.20` 这类命令。
-`>` 可能被 shell 当作重定向符号，生成类似 `=1.20`、`=4.5` 的奇怪文件。
-用 `requirements.txt` 可以避开这个问题。
+> 不要直接在 zsh 里运行没有引号的 `pip install numpy>=1.20` 这类命令。
+> `>` 可能被 shell 当作重定向符号，生成类似 `=1.20`、`=4.5` 的奇怪文件。
+> 用 `requirements.txt` 可以避开这个问题。
 
 ### 4. 下载 MediaPipe Pose 模型
 
@@ -155,47 +146,7 @@ python test_pipeline.py
 ALL E2E ASSERTIONS PASSED
 ```
 
-## 如果你只想先打开现有本地样例
 
-这个工作目录里如果已经有这些文件：
-
-```text
-song.mp3
-i_know.mp4
-models/pose_landmarker.task
-data/ref_moves/*.movetab.npz
-data/charts/song.chart.json
-```
-
-可以先试运行：
-
-```bash
-python play_chart.py --chart data/charts/song.chart.json --move-library data/ref_moves --cam 0
-```
-
-按 `q` 或 `Esc` 退出。
-
-旧版动作库只有随机模型生成的 embedding，没有保存当时的模型参数，无法可靠迁移。
-如果运行时提示 `Legacy move library`，需要用原来的标注片段重训一次：
-
-```bash
-python train_moves.py data/ref_moves --override \
-  --bpm 120 --bpm-multiplier 1.0 --beat-offset-sec 0.0 \
-  --add start demos/i_know.mp4 IN_BEAT OUT_BEAT "longmao_start"
-```
-
-把 `IN_BEAT`、`OUT_BEAT` 替换成训练源视频里这个动作的起止拍号。
-
-本地样例有一个需要注意的点：谱面里的动作名必须和动作库里的名字一致。
-例如谱面里如果是 `reference`，但 `data/ref_moves/` 里只有
-`start.movetab.npz`，运行时仍会识别人体，但相似度会按缺少参考动作处理，
-得分会很低或不合理。可以用编辑器把动作名改成动作库中的真实名字：
-
-```bash
-python edit_chart.py --chart data/charts/song.chart.json --move-library data/ref_moves
-```
-
-在编辑器里选中动作，按 `m`，输入动作名，例如 `start`，按 Enter，再按 `s` 保存。
 
 ## 完整使用流程
 
@@ -207,6 +158,8 @@ python edit_chart.py --chart data/charts/song.chart.json --move-library data/ref
 4. 打开摄像头游玩。
 
 ### 第 1 步：训练参考动作库
+
+**对于常见的技，推荐4拍为一个动作。即一个4个8拍的技由8个动作组成。同一个动作至少添加两个样本**
 
 参考动作库保存在一个目录里，每个动作会生成一个
 `<动作名>.movetab.npz` 文件。谱面里的 `move_name` 必须和这些动作名一致。
@@ -222,9 +175,9 @@ python train_moves.py data/ref_moves \
 参数含义：
 
 - `data/ref_moves`：动作库输出目录。
-- `--bpm`：训练源视频对应音乐的原始 BPM。
+- `--bpm`：训练源视频对应音乐的原始 BPM。（问题：这里要手动给bpm，应该用软件检测会好一些，至少和后面制谱部分是统一的）
 - `--bpm-multiplier`：训练视频实际打拍倍率。实际训练 BPM =
-  `--bpm × --bpm-multiplier`；二倍速打填 `2.0`，半速打填 `0.5`。
+  `--bpm × --bpm-multiplier`；二倍速打填 `2.0`，半速打填 `0.5`。（我训练kzn和I know...的时候都是用的2倍，这是实际测试出来的数值）（此处与后面制谱环节是统一的，制谱自动识别的bpm可能有误，但是**好像**误差都是2倍的关系，故引入multiplier）
 - `--beat-offset-sec`：训练源视频第 0 拍相对视频开头的秒数。
 - `NAME`：动作名，例如 `wave`、`squat`、`start`。
 - `VIDEO`：包含该动作的视频。
@@ -245,7 +198,7 @@ python train_moves.py data/ref_moves \
   --add squat demos/squat.mp4 8 12 "body squat"
 ```
 
-同一个 `NAME` 可以重复添加，程序会把多个样例合并到同一个动作条目里：
+同一个 `NAME` 可以重复添加，程序会把多个样例合并到同一个动作条目里(这个很重要，用于将动作更加generalize，提高识别率)
 
 ```bash
 python train_moves.py data/ref_moves \
@@ -291,7 +244,7 @@ python create_chart.py \
 输出是一个 JSON 谱面文件。自动制谱会做这些事：
 
 - 用 `librosa` 估计原始 BPM，再乘以 `--bpm-multiplier` 得到实际游玩 BPM。
-  如果提供 `--beat-offset-sec`，拍点按 `offset + n * 60 / bpm` 生成规则 beat grid。
+  如果提供 `--beat-offset-sec`，拍点按 `offset + n * 60 / bpm` 生成规则 beat grid（推荐！这样更稳定，而且第0拍刚好就是offset指定的入点）。
 - 用 MediaPipe 从参考舞蹈视频里提取骨架。
 - 按每个训练动作的 beat 时值，在目标歌曲 BPM 下截取对应长度的参考视频窗口。
 - 同时比较正常和镜像姿态，拒绝低于动作阈值的窗口。
@@ -303,33 +256,46 @@ python create_chart.py \
 常用参数：
 
 - `--no-downbeats-only`：默认只在每 4 拍的强拍上放动作；加这个参数后可以在所有拍点放动作。
+
 - `--beat-offset-sec 0.5`：第一拍 offset，单位秒。提供后使用规则拍点：
   `offset + n * 60 / 实际BPM`。
+  
 - `--bpm-multiplier 2.0`：BPM 倍率。实际游玩 BPM =
   原始检测 BPM × 倍率；低 BPM 歌可用 `2.0`，高 BPM 歌可用 `0.5`。
+  
 - `--min-quantile 0.55`：动作能量阈值。越高，生成的动作越少。
+
 - `--detection-threshold 0.85`：临时覆盖动作库中校准好的检测阈值。
+
 - `--detection-hop-sec 0.1`：旧秒长动作库的扫描步长；beat-based 动作会直接在拍点上检测。
+
 - `--detection-cooldown-sec 1.5`：覆盖自动去重间隔；默认使用动作自身时长。
+
 - `--scoring-window-sec 0.5`：命中窗口半宽，`0.5` 表示目标时间前后 0.5 秒内都可判定。
+
 - `--exclude-intro-sec 4.0`：开头多少秒不生成动作。
+
 - `--exclude-outro-sec 4.0`：结尾多少秒不生成动作。
 
-示例：生成更密集的谱面。
+  **示例⬇️**
 
-```bash
+```shell
 python create_chart.py \
-  --song song.mp3 \
-  --dance demos/full_reference_dance.mp4 \
+  --song data/songs/kzn.mp3 \
+  --dance demos/kzn.mp4 \
   --move-library data/ref_moves \
-  --out data/charts/song_dense.chart.json \
-  --bpm-multiplier 2.0 \
+  --out data/charts/song_debug.chart-kzn.json \
+  --beat-offset-sec 9 \
+  --exclude-intro-sec 0 \
+  --exclude-outro-sec 0 \
   --no-downbeats-only \
-  --min-quantile 0.35 \
-  --scoring-window-sec 0.6
+  --detection-threshold 0.6 \
+	--bpm-multiplier 2.0
 ```
 
-### 第 3 步：编辑谱面
+
+
+### 第 3 步：编辑谱面（主要节拍图标对齐的是动作的结束点，chart中看到的也是）
 
 打开编辑器：
 
@@ -404,7 +370,7 @@ python play_chart.py \
 
 - `--cam 0`：摄像头编号。
 - `--window-frames 60`：姿态缓存的基础容量；动作窗口优先按动作拍长和当前 BPM 截取。
-- `--pass-threshold 0.5`：总分达到多少算 HIT。
+- `--pass-threshold 0.5`：总分达到多少算 HIT。（目前识别率较低，可以降低一些）
 - `--embed-dim`、`--in-channels`、`--model-seed`：仅用于兼容性检查；实际值从动作库清单读取。
 - `--max-seconds 10`：运行指定秒数后自动退出，方便调试。
 - `--no-audio`：关闭内置音乐播放，退回无声计时模式。
@@ -412,7 +378,7 @@ python play_chart.py \
 - `--audio-device 3`：手动指定输出设备编号或名称片段；默认不传，跟随系统默认输出。
 - `--list-audio-devices`：列出可用输出设备后退出。
 - `--debug-hud`：在摄像头画面上显示当前动作、动作窗口、pose 数量、分数拆解和 MISS 原因。
-- `--debug-terminal`：每个动作判定结束后，把该动作的 debug 信息输出到终端 stdout。
+- `--debug-terminal`：每个动作判定结束后，把该动作的 debug 信息输出到终端 (stdout)。
 - `--input-latency-sec 0.2`：摄像头或 OBS 虚拟摄像头比音乐慢时使用。正数表示输入画面滞后于谱面音频。
 - `--mirror` / `--no-mirror`：是否允许游玩时匹配左右镜像动作；默认开启。画面方向已经和训练视频一致时，可以用 `--no-mirror` 关闭。
 
@@ -420,6 +386,14 @@ python play_chart.py \
 窗口中按 `Space` 可以暂停 / 继续，按 `q` 或 `Esc` 退出。
 
 如果音乐文件找不到，或者系统没有可用音频输出设备，程序会打印警告并退回无声计时模式。
+
+**示例（使用obs虚拟摄像头测试用）⬇️**
+
+```shell
+python play_chart.py --chart data/charts/song_debug.chart-kzn.json --move-library data/ref_moves --cam 1 --debug-hud --debug-terminal --pass-threshold 0.4 --no-mirror
+```
+
+
 
 ## 谱面格式
 
@@ -459,14 +433,15 @@ python play_chart.py \
 }
 ```
 
-关键字段：
+针对"moves":[]的一些解释：
 
-- `move_name`：动作库中的动作名。必须存在于 `data/ref_moves`。
-- `beat_sec`：目标命中时间，单位秒。
-- `beat_index`：目标拍点编号。
-- `scoring_window_sec`：命中窗口半宽。
-- `duration_beats`：动作占几拍。大于 0 时，运行时会用当前谱面 BPM 换算动作窗口秒长。
-- `beat_grid`：整首歌的拍点列表。
+- `"beat_sec"`是动作结束的秒
+- `"beat_index"`是动作结束的节拍相位（注意beat_index是从0开始算的）
+- `"scoring_window_sec"`是判定窗口半宽，表示在beat_sec的左右多少秒内都是可以被判定的
+- `"intensity"` 自动制谱时会根据动作能量给一个 `0.0-1.0` 的值，表示这个动作看起来有多“用力/剧烈”。但现在游玩判定逻辑里基本不靠它打分
+- `"label"` 目前是备注字段，不参与游玩判定
+
+"scoring_windows"已经被弃用了，但是生成的时候依然会生成。我没有把它删掉，后续如果需要你可以把它加上。
 
 `bpm` 和 `beat_grid.bpm` 保存的是已经乘过 `--bpm-multiplier` 的实际游玩 BPM；
 `play_chart.py` 会直接使用这个值，不需要再传倍率。
@@ -639,31 +614,6 @@ $env:MPLCONFIGDIR = "$PWD\.cache\matplotlib"
 先检查训练的 `IN_BEAT/OUT_BEAT` 是否只覆盖一个完整动作短语。误检较多时提高
 `--detection-threshold` 或 `--detection-cooldown-sec`；漏检时小幅降低阈值。
 更稳妥的做法是给同一动作添加多个样本，并保留自动背景校准。
-
-## 开发验证
-
-基础语法检查：
-
-```bash
-python -m py_compile \
-  play_chart.py \
-  create_chart.py \
-  edit_chart.py \
-  train_moves.py \
-  package/auto_choreographer.py \
-  package/audio_playback.py \
-  package/chart.py \
-  package/lib/skeleton_extractor.py \
-  package/move_tables.py \
-  package/runtime.py \
-  package/scoring.py
-```
-
-端到端合成测试：
-
-```bash
-python test_pipeline.py
-```
 
 ## 已知限制
 
